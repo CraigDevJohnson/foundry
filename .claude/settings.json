@@ -16,7 +16,7 @@
       "Bash(aws login*)",
       "Bash(*--profile root*)",
       "Bash(*PROFILE=root*)",
-      "mcp__671f7a52-56fe-42c3-9854-a8c1a325a21f"
+      "mcp__claude_ai_AWS_MCP"
     ],
     "disableBypassPermissionsMode": "disable"
   }
