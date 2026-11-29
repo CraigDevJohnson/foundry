@@ -1,6 +1,10 @@
-terraform {
-  required_version = "~> 1.12.0"
+language {
+  compatible_with {
+    opentofu = "~> 1.12.0"
+  }
+}
 
+terraform {
   # The deploy role's own state, beside the infra root's in the same bucket.
   # The deploy role can't read or write this key.
   backend "s3" {
