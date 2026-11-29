@@ -25,6 +25,12 @@ restores and the license) is in [docs/operations.md](../docs/operations.md).
 
 ## Commands
 
+The CI and Deploy workflows install the CLI pinned in [.opentofu-version](../.opentofu-version).
+For a local checkout, put [tenv](https://github.com/tofuutils/tenv)'s `tofu`
+proxy on your shell's PATH and run `tenv tofu install` from the repository
+root. Run `tofu version` there to confirm the selected version. A standalone
+CLI at the same version also works.
+
 Offline checks, also run by CI, need no AWS credentials. The tests in
 `tests/foundry.tftest.hcl` check the plan with a mocked provider, and
 `tests/fixtures/bootstrap.zip` stands in for the controller's zip. The tests
@@ -32,10 +38,10 @@ in `bootstrap/tests` check the deploy role's limits the same way:
 
 ```sh
 tofu fmt -check -recursive infra
-tofu -chdir=infra init -backend=false
+tofu -chdir=infra init -backend=false -input=false -lockfile=readonly
 tofu -chdir=infra validate
 tofu -chdir=infra test
-tofu -chdir=infra/bootstrap init -backend=false
+tofu -chdir=infra/bootstrap init -backend=false -input=false -lockfile=readonly
 tofu -chdir=infra/bootstrap validate
 tofu -chdir=infra/bootstrap test
 ```
