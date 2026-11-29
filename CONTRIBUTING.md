@@ -44,9 +44,11 @@ settings, which the deploy role can't make. Read
 
 ## Commit messages and pull request titles
 
-Write one plain sentence in the imperative that says what changes, for
-example `Serve Foundry at https://foundry.craigdevjohnson.com through nginx on
-the host`. Dependabot keeps its own `build(deps):` titles.
+Use [Conventional Commits](https://www.conventionalcommits.org/): a type, an
+optional scope, then a short summary in the imperative that says what changes,
+for example `feat(host): serve Foundry at https://foundry.craigdevjohnson.com
+through nginx`. The types are `feat`, `fix`, `docs`, `refactor`, `test`,
+`build`, `ci` and `chore`. Dependabot keeps its own `build(deps):` titles.
 
 ## Issues
 
