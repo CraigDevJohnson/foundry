@@ -1,0 +1,47 @@
+# Render an installation tree
+
+Render turns a complete manifest into an offline installation tree: `host/render.py` writes `etc/foundry/host.json`, the certbot configuration, an fstab fragment, the systemd units, `hostlib.py` and the `foundry-host` wrapper into a new directory. It installs nothing and contacts no host. It refuses an incomplete manifest, an existing output directory, and a checkout that is not clean at the manifest's `setup_revision`.
+
+## Sub-features
+
+- `render-tree` writes the tree with `host.json` at mode `0600`, `foundry-host` at `0755` and every other file at `0644`.
+- `render-sources` copies `hostlib.py`, `foundry-host` and the unit templates byte for byte from the checkout.
+- `render-existing-output` refuses an output directory that exists, and changes nothing in it.
+- `render-revision` refuses a manifest whose `setup_revision` is not the checkout's `HEAD`, and writes nothing.
+- `render-incomplete` refuses a manifest with a missing pin, such as `host/host.example.json`, and writes nothing.
+- `render-clean` refuses a checkout with a modified, staged or untracked file, and writes nothing.
+- `render-untracked-input` refuses a checkout whose `host/templates` holds a file Git does not track, even one Git ignores, and writes nothing.
+
+## How to get to it (user POV)
+
+- Run `python3 host/render.py --manifest /private/host.json --output /private/rendered` from a clean checkout at the reviewed commit.
+
+## Driving it with control-foundry
+
+Preconditions:
+
+- A run is live and `control-foundry doctor` exits 0.
+- `control-foundry fixture render-checkout` has run. It makes `$VF_SCRATCH/render/checkout`, a clean Git checkout holding this working tree's `host/` folder, and `$VF_SCRATCH/render/manifest.json`, a complete manifest of synthetic pins at that checkout's commit.
+
+- **Check before.** Look for the tree before rendering. Run `control-foundry cli --label "render-tree before" --expect-exit 0 'test -f "$VF_SCRATCH/render/out/etc/foundry/host.json" && test -x "$VF_SCRATCH/render/out/usr/local/sbin/foundry-host"'`. It exits 1.
+- **Render.** Render the manifest. Run `control-foundry cli --label render-tree --expect-exit 0 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest "$VF_SCRATCH/render/manifest.json" --output "$VF_SCRATCH/render/out"'`. It exits 0, with nothing on stdout or stderr.
+- **Check after.** Look for the tree again. Run `control-foundry cli --label "render-tree after" --expect-exit 0 'test -f "$VF_SCRATCH/render/out/etc/foundry/host.json" && test -x "$VF_SCRATCH/render/out/usr/local/sbin/foundry-host"'`. It exits 0.
+- **Tree.** Record what was written. Run `control-foundry tree '$VF_SCRATCH/render/out' --label render-tree --expect etc/foundry/host.json=0600 --expect usr/local/sbin/foundry-host=0755 --expect-files-mode 0644 --expect-files 8`. It exits 0. The listing has `etc/foundry/host.json` at `0600`, `usr/local/sbin/foundry-host` at `0755`, and at `0644`: `etc/foundry/certbot.ini`, `etc/fstab.foundry`, `usr/local/lib/foundry/hostlib.py` and the three units under `etc/systemd/system/`.
+- **Sources.** Compare the copies with the working tree. Run `control-foundry cli --label render-sources --expect-exit 0 'cmp host/hostlib.py "$VF_SCRATCH/render/out/usr/local/lib/foundry/hostlib.py" && cmp host/foundry-host "$VF_SCRATCH/render/out/usr/local/sbin/foundry-host" && for unit in foundry.service foundry-cert-renew.service foundry-cert-renew.timer; do cmp "host/templates/$unit" "$VF_SCRATCH/render/out/etc/systemd/system/$unit" || exit 1; done && diff -r host/templates "$VF_SCRATCH/render/out/etc/systemd/system"'`. It exits 0.
+- **Existing output.** Keep a copy of the tree, then render into the same directory again and compare. Run `control-foundry cli --label render-existing-output --expect-exit 0 'cp -R "$VF_SCRATCH/render/out" "$VF_SCRATCH/render/out-kept"'`, `control-foundry cli --label render-existing-output --expect-exit 1 --expect-stderr 'Output already exists' 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest "$VF_SCRATCH/render/manifest.json" --output "$VF_SCRATCH/render/out"'` and `control-foundry cli --label render-existing-output --expect-exit 0 'diff -r "$VF_SCRATCH/render/out-kept" "$VF_SCRATCH/render/out"'`. All exit 0: the renderer ended with status 1 and changed nothing.
+- **Wrong revision.** Render a manifest pinned to another commit. Run `control-foundry cli --label render-revision --expect-exit 1 --expect-stderr 'setup_revision does not match' 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest "$VF_SCRATCH/render/manifest-wrong-revision.json" --output "$VF_SCRATCH/render/out-revision"; code=$?; test -e "$VF_SCRATCH/render/out-revision" && exit 3; exit $code'`. It exits 0: status 1, and no output directory.
+- **Incomplete manifest.** Render the example manifest. Run `control-foundry cli --label render-incomplete --expect-exit 1 --expect-stderr 'Missing or invalid pin' 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest host/host.example.json --output "$VF_SCRATCH/render/out-incomplete"; code=$?; test -e "$VF_SCRATCH/render/out-incomplete" && exit 3; exit $code'`. It exits 0.
+- **Modified file.** Change a tracked file in the checkout, then render. Run `control-foundry cli --label render-clean --expect-exit 0 'printf "\n# unreviewed\n" >> "$VF_SCRATCH/render/checkout/host/hostlib.py"'` and `control-foundry cli --label render-clean --expect-exit 1 --expect-stderr 'clean Git checkout' 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest "$VF_SCRATCH/render/manifest.json" --output "$VF_SCRATCH/render/out-modified"; code=$?; test -e "$VF_SCRATCH/render/out-modified" && exit 3; exit $code'`. Both exit 0: the renderer ended with status 1 and wrote nothing. Then make the fixture again with `control-foundry fixture render-checkout --fresh`.
+- **Staged file.** Change a template and stage it, then render. Run `control-foundry cli --label render-clean --expect-exit 0 'printf "\n# unreviewed\n" >> "$VF_SCRATCH/render/checkout/host/templates/foundry.service" && git -C "$VF_SCRATCH/render/checkout" add host/templates/foundry.service'` and `control-foundry cli --label render-clean --expect-exit 1 --expect-stderr 'clean Git checkout' 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest "$VF_SCRATCH/render/manifest.json" --output "$VF_SCRATCH/render/out-staged"; code=$?; test -e "$VF_SCRATCH/render/out-staged" && exit 3; exit $code'`. Both exit 0. Then run `control-foundry fixture render-checkout --fresh`.
+- **Untracked file.** Add a template Git does not track, then render. Run `control-foundry cli --label render-clean --expect-exit 0 'printf "[Unit]\n" > "$VF_SCRATCH/render/checkout/host/templates/extra.service"'` and `control-foundry cli --label render-clean --expect-exit 1 --expect-stderr 'clean Git checkout' 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest "$VF_SCRATCH/render/manifest.json" --output "$VF_SCRATCH/render/out-untracked"; code=$?; test -e "$VF_SCRATCH/render/out-untracked" && exit 3; exit $code'`. Both exit 0. Then run `control-foundry fixture render-checkout --fresh`.
+- **Ignored input.** Add a template Git ignores, then render. The fixture checkout ignores `*.ignored`, so Git calls the checkout clean. Run `control-foundry cli --label render-untracked-input --expect-exit 0 --expect-stdout '!! host/templates/extra.ignored' 'printf "[Unit]\n" > "$VF_SCRATCH/render/checkout/host/templates/extra.ignored" && test -z "$(git -C "$VF_SCRATCH/render/checkout" status --porcelain --untracked-files=all)" && git -C "$VF_SCRATCH/render/checkout" status --porcelain --untracked-files=all --ignored'` and `control-foundry cli --label render-untracked-input --expect-exit 1 --expect-stderr 'untracked render input' 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest "$VF_SCRATCH/render/manifest.json" --output "$VF_SCRATCH/render/out-ignored"; code=$?; test -e "$VF_SCRATCH/render/out-ignored" && exit 3; exit $code'`. Both exit 0: Git lists the file only as ignored, and the renderer still refuses it. Then run `control-foundry fixture render-checkout --fresh`.
+
+## Gotchas
+
+- The renderer refuses any checkout with uncommitted changes, so it can't run from a working tree under change. The fixture copies your working tree's `host/` into a clean checkout of its own: the tree is rendered from your files, at the fixture's commit, not at the repository's `HEAD`.
+- An edit to `host/` after `fixture render-checkout` is not in the fixture. Run `control-foundry fixture render-checkout --fresh`, which also removes every output directory under `$VF_SCRATCH/render`.
+- Each unclean case leaves the fixture checkout unclean. Run `control-foundry fixture render-checkout --fresh` after each one, as the recipe does, or the next case is refused for the last one's reason.
+- The fixture checkout ignores `__pycache__/` and `*.ignored`, as the checkout in `tests/test_render_revision.py` does. `*.ignored` is there only so that a recipe can add a file Git ignores.
+- The pins are the synthetic ones the repo's tests use. A real manifest is private: never copy one into the checkout, the scratch folder or the evidence.
+- The renderer calls `git` with `PATH` set to `/usr/sbin:/usr/bin:/sbin:/bin`. A `git` found only elsewhere makes it answer `Cannot verify the source Git checkout`.
+- Rendering never installs. Installing the tree on the host, and the commands in it, are not covered.

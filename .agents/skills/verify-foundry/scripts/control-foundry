@@ -1,0 +1,1782 @@
+#!/usr/bin/env python3
+"""Run Foundry's controller and host tooling on this computer, drive them, and keep the proof.
+
+A run is one launch: the controller built from this checkout, started twice
+(on a local port, as `task run` serves it, and on a stand-in Lambda runtime,
+as the Function URL serves it), against stand-ins for EC2, Systems Manager
+and Foundry's join page. Nothing here needs AWS credentials or reaches AWS,
+GitHub or the real host.
+
+  control-foundry launch                 build, start and self-check a run
+  control-foundry doctor                 is this run worth driving? It only reads
+  control-foundry world ...              set what the stand-in host looks like
+  control-foundry request METHOD PATH    ask the controller on its local port
+  control-foundry invoke METHOD PATH     ask the controller on Lambda
+  control-foundry expect ...             check the end state; exits 1 if it is not there
+  control-foundry cli 'COMMAND'          run a shell command and record it
+  control-foundry fixture NAME           make inputs for the host tooling
+  control-foundry tree DIRECTORY         record what a directory holds
+  control-foundry evidence               write the run's summary and copy its logs
+  control-foundry cleanup                stop the run and remove its scratch folder
+  control-foundry runs                   list this checkout's runs
+
+request, invoke and tree show what they saw and exit 0 whatever it is, unless
+they are given --expect... options: then they exit 1 when one does not hold. Every
+drive step is written to .verify/<run id>/ in this checkout, which cleanup
+never removes. Python standard library only, 3.9 or newer.
+"""
+import argparse
+import datetime
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+sys.dont_write_bytecode = True
+
+SCRIPTS = Path(__file__).resolve().parent
+REPO = SCRIPTS.parents[3]
+EVIDENCE = REPO / '.verify'
+INSTANCE_ID = 'i-0123456789abcdef0'
+ACCOUNT = '123456789012'
+FUNCTION_URL_HOST = 'verifyfoundry.lambda-url.us-west-2.on.aws'
+CALLERS = {
+    'site': 'arn:aws:sts::%s:assumed-role/site-dev-server/verify-foundry' % ACCOUNT,
+    'other-site': 'arn:aws:sts::%s:assumed-role/site-prod-server/verify-foundry' % ACCOUNT,
+    'operator': 'arn:aws:sts::%s:assumed-role/Operator/verify-foundry' % ACCOUNT,
+    'unsigned': None,
+}
+CERTIFICATE_CONFIG = '''[req]
+distinguished_name = dn
+x509_extensions = v3
+prompt = no
+[dn]
+CN = %s
+[v3]
+subjectAltName = DNS:localhost, IP:127.0.0.1
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, digitalSignature, keyCertSign
+extendedKeyUsage = serverAuth
+'''
+STALE = ('Run %s is stale: it stopped without a cleanup, so nothing can drive it. '
+         'Clear it away with: control-foundry cleanup --run %s')
+# The AWS operations a count can be about: what the stand-in answers, and what
+# the controller must never ask for. Any other name is a typing mistake, and 0
+# calls of it would always be true.
+AWS_OPERATIONS = ('DescribeInstances', 'StartInstances', 'CreateTags', 'DescribeInstanceInformation', 'SendCommand',
+                  'GetCommandInvocation')
+AWS_REFUSED = ('StopInstances', 'RebootInstances', 'TerminateInstances', 'RunInstances', 'DeleteTags',
+               'ModifyInstanceAttribute', 'ListCommands', 'ListCommandInvocations', 'CancelCommand')
+CHECK_NAMES = ('host', 'agent', 'foundry', 'stop')
+# What a command run through cli keeps of the caller's environment. Nothing
+# else is passed on, so no token or key in it reaches a command or the evidence.
+CLI_KEEPS = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TERM', 'TZ', 'LANG')
+
+
+class Failure(Exception):
+    """Something the caller has to read and act on."""
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def rfc3339(moment):
+    return moment.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def seconds(text):
+    """A duration such as 90, 90s, 15m or 2h, in seconds."""
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)([smh]?)', text)
+    if not match:
+        raise argparse.ArgumentTypeError('write a duration as 90s, 15m or 2h')
+    return float(match.group(1)) * {'': 1, 's': 1, 'm': 60, 'h': 3600}[match.group(2)]
+
+
+def some(text):
+    """Text that says something. An empty expectation, such as an unset
+    variable leaves, would hold whatever happens."""
+    if not text.strip():
+        raise argparse.ArgumentTypeError('it is empty, so it would check nothing')
+    return text
+
+
+def parts(text):
+    """a,b as a list. An empty one, such as an unset variable leaves between two
+    commas, would silently be one check less."""
+    result = [item.strip() for item in text.split(',')]
+    if not all(result):
+        raise argparse.ArgumentTypeError('it is empty, or has an empty part, which would check nothing')
+    return result
+
+
+def pairs(text):
+    """key=value,key=value as a dictionary."""
+    result = {}
+    for item in parts(text):
+        key, separator, value = item.partition('=')
+        if not separator or not key.strip() or not value.strip():
+            raise argparse.ArgumentTypeError('write %r as key=value' % item)
+        if key.strip() in result:
+            raise argparse.ArgumentTypeError('%s is given twice' % key.strip())
+        result[key.strip()] = value.strip()
+    return result
+
+
+def checks_pairs(text):
+    """host=running,stop=none as a dictionary."""
+    result = pairs(text)
+    for key in result:
+        if key not in CHECK_NAMES:
+            raise argparse.ArgumentTypeError('checks has %s, not %r' % (', '.join(CHECK_NAMES), key))
+    return result
+
+
+def known_operation(operation):
+    if operation not in AWS_OPERATIONS + AWS_REFUSED:
+        raise argparse.ArgumentTypeError('%r is no AWS operation this knows: %s'
+                                         % (operation, ', '.join(AWS_OPERATIONS + AWS_REFUSED)))
+    return operation
+
+
+def call_counts(text):
+    """Operation=count,... as a dictionary of whole numbers, or none: no AWS call at all."""
+    if text.strip() == 'none':
+        return {}
+    counts = pairs(text)
+    for operation, count in counts.items():
+        known_operation(operation)
+        if not count.isdigit():
+            raise argparse.ArgumentTypeError('write %s=%s as an AWS operation and how often, such as SendCommand=1'
+                                             % (operation, count))
+        counts[operation] = int(count)
+    return counts
+
+
+def call_condition(text):
+    """OPERATION:KEY=VALUE,... as (operation, parameters): an AWS call with those parameters."""
+    operation, separator, parameters = text.partition(':')
+    if not separator:
+        raise argparse.ArgumentTypeError('write an AWS call as OPERATION:KEY=VALUE,...')
+    return known_operation(operation.strip()), pairs(parameters)
+
+
+def log_condition(text):
+    """MSG:KEY=VALUE,... as (msg, fields): a controller log line with that msg and those fields."""
+    message, separator, fields = text.partition(':')
+    if not message.strip():
+        raise argparse.ArgumentTypeError('write a log line as MSG:KEY=VALUE, such as stop:outcome=sent')
+    return message.strip(), pairs(fields) if separator else {}
+
+
+def header_pair(text):
+    """"Name: value" as (name, value)."""
+    name, separator, value = text.partition(':')
+    if not separator or not name.strip() or not value.strip():
+        raise argparse.ArgumentTypeError('write a header as "Name: value"')
+    return name.strip(), value.strip()
+
+
+def span(text):
+    """LOW-HIGH, two numbers of seconds."""
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)', text)
+    if not match or float(match.group(1)) >= float(match.group(2)):
+        raise argparse.ArgumentTypeError('write a span of seconds as LOW-HIGH, such as 2.5-5.5')
+    return float(match.group(1)), float(match.group(2))
+
+
+def file_mode(text):
+    """Four octal digits, as tree shows a mode."""
+    if not re.fullmatch(r'0[0-7]{3}', text):
+        raise argparse.ArgumentTypeError('write a mode as four octal digits, such as 0600')
+    return text
+
+
+def file_with_mode(text):
+    """PATH=MODE as (path, mode)."""
+    path, separator, mode = text.rpartition('=')
+    if not separator or not path:
+        raise argparse.ArgumentTypeError('write a file and its mode as PATH=0600')
+    return path, file_mode(mode)
+
+
+def link_to(text):
+    """LINK=TARGET as (link, target)."""
+    link, separator, target = text.partition('=')
+    if not separator or not link or not target:
+        raise argparse.ArgumentTypeError('write a link and what it points to as LINK=TARGET')
+    return link, target
+
+
+class Once(argparse.Action):
+    """An option that can be given once: a second value would silently replace
+    the first one."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error('%s is given twice' % option_string)
+        setattr(namespace, self.dest, values)
+
+
+class OncePerFile(argparse.Action):
+    """PATH=MODE, for as many files as there are, but once for each: a second
+    mode would silently replace the first one."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        named = getattr(namespace, self.dest, None) or {}
+        if values[0] in named:
+            parser.error('%s names %s twice' % (option_string, values[0]))
+        setattr(namespace, self.dest, {**named, values[0]: values[1]})
+
+
+def typed():
+    """The command as it was typed, without the options that only name the
+    step or the run: the words a reader would type to repeat it."""
+    words, arguments = [], iter(sys.argv[1:])
+    for word in arguments:
+        if word in ('--label', '--run'):
+            next(arguments, None)
+        elif not word.startswith(('--label=', '--run=')):
+            words.append(word)
+    return ' '.join(words)
+
+
+def slug(text):
+    return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')[:48]
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def git(*arguments):
+    result = subprocess.run(['git', '-C', str(REPO), *arguments], capture_output=True, text=True)
+    return result.returncode, result.stdout.strip()
+
+
+def source_fingerprint():
+    """One digest of everything the controller is built from, so doctor can
+    tell a build made before the latest edit."""
+    digest = hashlib.sha256()
+    sources = [REPO / 'go.mod', REPO / 'go.sum']
+    for directory in ('cmd', 'internal'):
+        sources += sorted(path for path in (REPO / directory).rglob('*.go')
+                          if not path.name.endswith('_test.go'))
+    for path in sources:
+        digest.update(str(path.relative_to(REPO)).encode() + b'\0' + path.read_bytes() + b'\0')
+    return digest.hexdigest()
+
+
+def ps(field, pid):
+    """One field ps shows of a process, or None. The text must not depend on
+    who asks, and ps writes a time in the caller's zone and language."""
+    environment = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LC_ALL': 'C', 'TZ': 'UTC'}
+    try:
+        result = subprocess.run(['ps', '-ww', '-o', field + '=', '-p', str(pid)], capture_output=True, text=True,
+                                errors='replace', env=environment)
+    except OSError as error:
+        raise Failure('ps can\'t run here (%s). control-foundry needs it to tell its own processes from others; '
+                      'a sandbox may refuse it.' % error)
+    return result.stdout.strip() or None
+
+
+def process_started(pid):
+    """When a process started, as the system reports it, or None if it is gone.
+    A PID alone can be reused; a PID with its start time can't."""
+    try:
+        fields = Path('/proc/%d/stat' % pid).read_text().rpartition(') ')[2].split()
+        return 'tick ' + fields[19]
+    except (OSError, IndexError):
+        pass
+    return ps('lstart', pid)
+
+
+def process_command(pid):
+    """The command line of a process, or an empty one."""
+    try:
+        return Path('/proc/%d/cmdline' % pid).read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace')
+    except OSError:
+        pass
+    return ps('command', pid) or ''
+
+
+class Run:
+    """One launch: its record and steps in .verify/<id>/, its scratch folder elsewhere."""
+
+    def __init__(self, run_id):
+        self.id = run_id
+        self.evidence = EVIDENCE / run_id
+        self.record = {}
+
+    @classmethod
+    def load(cls, run_id):
+        run = cls(run_id)
+        try:
+            run.record = json.loads((run.evidence / 'run.json').read_text())
+        except (OSError, ValueError):
+            raise Failure('No run %s in %s. List runs with: control-foundry runs' % (run_id, EVIDENCE))
+        return run
+
+    @classmethod
+    def every(cls):
+        runs = []
+        for path in sorted(EVIDENCE.glob('*/run.json')):
+            try:
+                runs.append(cls.load(path.parent.name))
+            except Failure:
+                continue
+        return runs
+
+    def condition(self):
+        """The run's status as it is now, which the record alone can't say: a
+        run recorded live whose stand-ins are gone, or recorded launching
+        whose launch is gone, is stale. Nothing can drive a stale run."""
+        status = self.record.get('status')
+        if status == 'live':
+            keeper = (self.record.get('processes') or {}).get('standin')
+        elif status == 'launching':
+            keeper = self.record.get('launcher')
+        else:
+            return status
+        return status if keeper and self.runs(keeper) else 'stale'
+
+    def runs(self, process):
+        """Whether a process of this run still runs: the same start time, or,
+        should that read otherwise, a command line that names this run's
+        scratch folder, which no other program's does."""
+        started = process_started(process['pid'])
+        if started is None:
+            return False
+        scratch = self.record.get('scratch')
+        return started == process['started'] or bool(scratch and scratch in process_command(process['pid']))
+
+    @classmethod
+    def select(cls, arguments, live=True):
+        """The run named with --run or VERIFY_FOUNDRY_RUN, or the only live one.
+        With several live and none named, refuse: guessing would drive
+        somebody else's run. A stale run is never picked."""
+        wanted = arguments.run or os.environ.get('VERIFY_FOUNDRY_RUN')
+        if wanted:
+            run = cls.load(wanted)
+            condition = run.condition()
+        else:
+            conditions = [(run, run.condition()) for run in cls.every()]
+            candidates = [run for run, condition in conditions if condition == 'live']
+            if not candidates:
+                notes = [STALE % (run.id, run.id) for run, condition in conditions if condition == 'stale']
+                if conditions and conditions[-1][1] != 'stale':
+                    last, ended = conditions[-1]
+                    notes.insert(0, 'Run %s is still launching.' % last.id if ended == 'launching'
+                                 else 'The last run, %s, ended as %s.' % (last.id, ended))
+                raise Failure('\n  '.join(['No live run in this checkout. Start one with: control-foundry launch']
+                                          + notes))
+            if len(candidates) > 1:
+                raise Failure('Several runs are live (%s). Name yours with --run <id>.'
+                              % ', '.join(run.id for run in candidates))
+            run, condition = candidates[0], 'live'
+        if live and condition == 'stale':
+            raise Failure(STALE % (run.id, run.id) + '\n  Then start a new one with: control-foundry launch')
+        if live and condition != 'live':
+            raise Failure('Run %s is %s, not live. Start a new one with: control-foundry launch'
+                          % (run.id, condition))
+        return run
+
+    @property
+    def scratch(self):
+        return Path(self.record['scratch'])
+
+    def save(self):
+        self.evidence.mkdir(parents=True, exist_ok=True)
+        partial = self.evidence / 'run.json.partial'
+        partial.write_text(json.dumps(self.record, indent=2, sort_keys=True) + '\n')
+        partial.replace(self.evidence / 'run.json')
+
+    def control(self, method, path, body=None, timeout=30):
+        """Ask the run's stand-ins through their control interface."""
+        try:
+            ready = json.loads((self.scratch / 'standin.json').read_text())
+        except (OSError, ValueError):
+            raise Failure('Run %s has no stand-ins to ask: its scratch folder is gone. '
+                          'Clean it up and launch again.' % self.id)
+        request = urllib.request.Request(
+            'http://127.0.0.1:%d%s' % (ready['ports']['control'], path), method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={'X-Control-Token': ready['token'], 'Content-Type': 'application/json'})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode('utf-8', 'replace')
+            try:
+                detail = json.loads(detail).get('error', detail)
+            except ValueError:
+                pass
+            raise Failure(str(detail))
+        except OSError as error:
+            raise Failure('The stand-ins of run %s do not answer (%s). Run: control-foundry doctor'
+                          % (self.id, error))
+
+    def controller_logs(self):
+        return {name: self.scratch / 'logs' / ('controller-%s.log' % name) for name in ('local', 'lambda')}
+
+    def step(self, kind, label, summary, lines, verdict=None):
+        """Write one step to the evidence folder and print it."""
+        steps = self.evidence / 'steps'
+        steps.mkdir(parents=True, exist_ok=True)
+        number = 1 + max([int(path.name.split('-', 1)[0]) for path in steps.glob('[0-9]*-*.txt')], default=0)
+        name = '%03d-%s%s.txt' % (number, kind, '-' + slug(label) if label else '')
+        head = ['step %03d %s%s' % (number, kind, ' [%s]' % label if label else ''),
+                'time: ' + rfc3339(utc_now()), 'summary: ' + summary]
+        if verdict:
+            head.append('verdict: ' + verdict)
+        text = '\n'.join(head + [''] + lines) + '\n'
+        (steps / name).write_text(text)
+        with open(self.evidence / 'steps.jsonl', 'a') as index:
+            index.write(json.dumps({'step': number, 'kind': kind, 'label': label, 'summary': summary,
+                                    'verdict': verdict, 'file': 'steps/' + name,
+                                    'time': rfc3339(utc_now())}, sort_keys=True) + '\n')
+        print(text + 'evidence: %s' % (steps / name).relative_to(REPO))
+
+
+class Window:
+    """What the controllers asked of the stand-ins, and logged, during one step."""
+
+    def __init__(self, run):
+        self.run = run
+        self.offsets = {name: path.stat().st_size if path.exists() else 0
+                        for name, path in run.controller_logs().items()}
+        state = run.control('GET', '/state')
+        self.calls, self.joins, self.blocked = state['calls'], state['join_requests'], len(state['blocked'])
+
+    def logs(self):
+        found = {}
+        for name, path in self.run.controller_logs().items():
+            with open(path, 'rb') as stream:
+                stream.seek(self.offsets[name])
+                found[name] = stream.read().decode('utf-8', 'replace').splitlines()
+        return found
+
+    def settle(self, name='local', count=1):
+        """The local controller writes its request line just after it answers,
+        so wait briefly for it before reading the step's log lines."""
+        deadline = time.monotonic() + 0.6
+        while name and time.monotonic() < deadline:
+            if sum('"msg":"request"' in line for line in self.logs()[name]) >= count:
+                break
+            time.sleep(0.02)
+
+    def entries(self):
+        """The step's log lines from both controllers, as JSON objects."""
+        found = []
+        for lines in self.logs().values():
+            for line in lines:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict):
+                    found.append(entry)
+        return found
+
+    def aws_calls(self):
+        return self.run.control('GET', '/calls?since=%d' % self.calls)
+
+    def refused(self):
+        """What tried to reach outside the stand-ins during the step."""
+        return [entry['target'] for entry in self.run.control('GET', '/state')['blocked'][self.blocked:]]
+
+    def lines(self, settle='local'):
+        """The step's log lines, AWS calls and join page requests, as text."""
+        self.settle(settle)
+        lines = []
+        for name, entries in self.logs().items():
+            if entries:
+                lines.append('controller log (%s):' % ('local port' if name == 'local' else 'on Lambda'))
+                lines += ['  ' + log_line(entry) for entry in entries]
+        calls = self.aws_calls()
+        lines.append('AWS calls the controller made:' if calls else 'AWS calls the controller made: none')
+        lines += ['  ' + call_line(call) for call in calls]
+        joins = self.run.control('GET', '/join-requests?since=%d' % self.joins)
+        if joins:
+            lines.append('join page requests:')
+            lines += ['  %s %s -> %s (join page %s)' % (join['method'], join['path'], join['outcome'], join['mode'])
+                      for join in joins]
+        refused = self.refused()
+        if refused:
+            lines.append('REFUSED, the controller tried to reach outside the stand-ins:')
+            lines += ['  ' + target for target in refused]
+        return lines
+
+
+def log_line(text):
+    """One controller log line without its timestamp: LEVEL msg key=value ..."""
+    try:
+        entry = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(entry, dict):
+        return text
+    rest = ' '.join('%s=%s' % (key, json.dumps(value) if isinstance(value, str) and ' ' in value else value)
+                    for key, value in entry.items() if key not in ('time', 'level', 'msg'))
+    return ('%s %s %s' % (entry.get('level', ''), entry.get('msg', ''), rest)).strip()
+
+
+def call_line(call):
+    params = call['params']
+    if call['service'] == 'ec2':
+        shown = ' '.join('%s=%s' % item for item in sorted(params.items()))
+    else:
+        shown = json.dumps(params, sort_keys=True, separators=(',', ':'))
+    return '#%d %s %s %s -> %d %s%s' % (call['seq'], call['service'], call['operation'], shown,
+                                        call['http_status'], call['outcome'],
+                                        ' (control-foundry\'s own read, not counted)' if call.get('quiet') else '')
+
+
+def world_lines(world):
+    stop = world['stop_command']
+    return [
+        'host: %s%s' % (world['host'], ', last started %s' % world['launched'] if world['launched']
+                        else ', no start time'),
+        'agent: ' + world['agent'],
+        'join page: ' + world['join_page'],
+        'stop command: ' + ('%s %s' % (stop['id'], stop['status']) if stop else 'none sent'),
+        'tags: ' + ', '.join('%s=%s' % item for item in sorted(world['tags'].items())),
+        'faults: ' + (', '.join('%s=%s' % (operation, fault['code'])
+                                for operation, fault in sorted(world['faults'].items())) or 'none'),
+    ] + (['still to come: ' + world['deferred']] if world.get('deferred') else [])
+
+
+# launch
+
+
+def preflight():
+    if sys.version_info < (3, 9):
+        raise Failure('control-foundry needs Python 3.9 or newer; this is %s' % sys.version.split()[0])
+    if not (REPO / 'cmd' / 'lambda' / 'main.go').is_file() or not (REPO / 'host' / 'hostlib.py').is_file():
+        raise Failure('%s is not a Foundry checkout: cmd/lambda/main.go or host/hostlib.py is missing' % REPO)
+    tools = {}
+    for name, command in (('go', ['go', 'version']), ('openssl', ['openssl', 'version']),
+                          ('git', ['git', '--version'])):
+        if not shutil.which(name):
+            raise Failure('%s is not on PATH; this checkout needs it (see CONTRIBUTING.md)' % name)
+        tools[name] = subprocess.run(command, capture_output=True, text=True).stdout.strip()
+    tools['python'] = 'Python ' + sys.version.split()[0]
+    if process_started(os.getpid()) is None:
+        raise Failure('ps does not show this process, so control-foundry could not tell its own processes from others')
+    ignored = subprocess.run(['git', '-C', str(REPO), 'check-ignore', '-q', '.verify/probe']).returncode
+    if ignored == 1:
+        raise Failure('.verify/ is not ignored by Git, so evidence could be committed. '
+                      'Add the line /.verify/ to .gitignore, then launch again.')
+    return tools
+
+
+def make_certificates(run):
+    """Two self-signed certificates for 127.0.0.1: the one the controllers
+    trust, and one they don't, for the join page's untrusted mode."""
+    tls = run.scratch / 'tls'
+    for name, subject in (('join-page', 'verify-foundry join page stand-in'),
+                          ('untrusted', 'verify-foundry untrusted stand-in')):
+        config = tls / (name + '.cnf')
+        config.write_text(CERTIFICATE_CONFIG % subject)
+        result = subprocess.run(
+            ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-config', str(config),
+             '-keyout', str(tls / (name + '-key.pem')), '-out', str(tls / (name + '.pem'))],
+            capture_output=True, text=True)
+        if result.returncode:
+            raise Failure('openssl could not make the run\'s certificate:\n' + result.stderr.strip())
+        (tls / (name + '-key.pem')).chmod(0o600)
+
+
+def build_controller(run):
+    """./cmd/lambda for this computer, with the build tag, -trimpath and
+    -buildvcs=false of `task build`. Its cross-compilation for Linux ARM64,
+    CGO_ENABLED=0 and -ldflags='-s -w' are left out."""
+    binary = run.scratch / 'bin' / 'controller'
+    command = ['go', 'build', '-tags', 'lambda.norpc', '-trimpath', '-buildvcs=false', '-o', str(binary),
+               './cmd/lambda']
+    result = subprocess.run(command, cwd=str(REPO), capture_output=True, text=True)
+    (run.scratch / 'logs' / 'build.log').write_text(
+        '$ ' + ' '.join(command) + '\n' + result.stdout + result.stderr + 'exit %d\n' % result.returncode)
+    if result.returncode:
+        raise Failure('The checkout does not build, so there is nothing to drive:\n%s'
+                      % (result.stdout + result.stderr).strip())
+    run.record['controller_sha256'] = sha256_file(binary)
+
+
+def start_standins(run, ttl_minutes):
+    log = open(run.scratch / 'logs' / 'standin.log', 'ab')
+    tls = run.scratch / 'tls'
+    process = subprocess.Popen(
+        [sys.executable, str(SCRIPTS / 'standin.py'), '--scratch', str(run.scratch),
+         '--binary', str(run.scratch / 'bin' / 'controller'), '--instance-id', INSTANCE_ID,
+         '--cert', str(tls / 'join-page.pem'), '--key', str(tls / 'join-page-key.pem'),
+         '--untrusted-cert', str(tls / 'untrusted.pem'), '--untrusted-key', str(tls / 'untrusted-key.pem'),
+         '--ttl-seconds', str(ttl_minutes * 60), '--run-id', run.id, '--helper', str(Path(__file__).resolve())],
+        stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(run.scratch), start_new_session=True)
+    run.record['processes'] = {'standin': {'pid': process.pid, 'started': process_started(process.pid)}}
+    run.save()
+    ready = run.scratch / 'standin.json'
+    deadline = time.monotonic() + 40
+    while not ready.exists():
+        if process.poll() is not None or time.monotonic() >= deadline:
+            raise Failure('The stand-ins or a controller did not start:\n' + tail(run.scratch / 'logs'))
+        time.sleep(0.1)
+    state = json.loads(ready.read_text())
+    for name, controller in state['controllers'].items():
+        run.record['processes']['controller-' + name] = {'pid': controller['pid'],
+                                                         'started': process_started(controller['pid'])}
+    run.record['ports'] = state['ports']
+    run.record['url'] = 'http://127.0.0.1:%d' % state['ports']['controller']
+    run.record['join_url'] = 'https://127.0.0.1:%d/join' % state['ports']['join']
+
+
+def tail(logs, count=15):
+    lines = []
+    for path in sorted(logs.glob('*.log')):
+        content = path.read_text(errors='replace').splitlines()[-count:]
+        if content:
+            lines += ['--- %s' % path.name] + content
+    return '\n'.join(lines) or '(no log output)'
+
+
+def self_check(run):
+    """Usable, not just up: with the stand-in host running and its join page
+    answering, both controllers must report ready. That takes the build, the
+    AWS endpoint, the run's certificate and the Lambda runtime all working."""
+    run.control('POST', '/world', {'op': 'host', 'state': 'running'})
+    window = Window(run)
+    lines, failures = [], []
+    for via in ('listener', 'lambda'):
+        status, _, body = ask(run, via, 'GET', '/server')
+        lines.append('%s: GET /server -> %d %s' % (via, status, body.strip()))
+        if status != 200 or answer_of(body).get('state') != 'ready':
+            failures.append('through the %s, GET /server answered %d %s, not state ready' % (via, status,
+                                                                                               body.strip()))
+    lines += window.lines()
+    run.control('POST', '/world', {'op': 'reset'})
+    mark_reset(run)
+    run.step('launch', 'self-check', 'both controllers report ready against the stand-ins'
+             if not failures else 'self-check failed', lines, 'FAIL' if failures else 'PASS')
+    if failures:
+        raise Failure('The run started but is not usable: ' + '; '.join(failures))
+
+
+def log_sizes(run):
+    return {name: path.stat().st_size if path.exists() else 0 for name, path in run.controller_logs().items()}
+
+
+def read_marks(run):
+    try:
+        marks = json.loads((run.scratch / 'marks.json').read_text())
+    except (OSError, ValueError):
+        marks = {}
+    return marks if isinstance(marks, dict) else {}
+
+
+def mark_reset(run):
+    """Remember where the controller logs stood at the last world reset: expect reads from there."""
+    (run.scratch / 'marks.json').write_text(json.dumps(log_sizes(run)))
+
+
+class OwnReads:
+    """control-foundry's own reads of the controller: doctor's, and the read
+    behind an expect. They must not change what a proof measures. While they
+    last, the stand-in marks the AWS calls they cause as quiet, so those set
+    off no world change that waits for a call (world host --after) and expect
+    --calls leaves them out. The log lines the reads leave are noted in
+    marks.json, so expect --log and --never-logged leave those out too."""
+
+    def __init__(self, run):
+        self.run, self.local = run, 0
+
+    def __enter__(self):
+        self.window = Window(self.run)
+        self.run.control('POST', '/quiet', {'seconds': 30})
+        return self
+
+    def ask(self, via, method, path):
+        self.local += via == 'listener'
+        return ask(self.run, via, method, path)
+
+    def __exit__(self, *exception):
+        try:
+            self.window.settle('local' if self.local else None, self.local)
+            self.run.control('POST', '/quiet', {'seconds': 0})
+            sizes, marks = log_sizes(self.run), read_marks(self.run)
+            for name, start in self.window.offsets.items():
+                if sizes[name] > start:
+                    marks.setdefault('skip', {}).setdefault(name, []).append([start, sizes[name]])
+            (self.run.scratch / 'marks.json').write_text(json.dumps(marks))
+        except (Failure, OSError):
+            pass  # The stand-ins or the scratch folder are gone; the quiet window closes by itself.
+        return False
+
+
+def command_launch(arguments):
+    if arguments.ttl_minutes <= 0:
+        raise Failure('--ttl-minutes must be more than 0')
+    tools = preflight()
+    run = Run(utc_now().strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(2))
+    _, head = git('rev-parse', 'HEAD')
+    _, changed = git('status', '--porcelain=v1')
+    run.record = {'id': run.id, 'status': 'launching', 'started': rfc3339(utc_now()), 'ended': None,
+                  'repo': str(REPO), 'head': head, 'changed_files': [line[3:] for line in changed.splitlines()],
+                  'sources': source_fingerprint(), 'tools': tools,
+                  'instance_id': INSTANCE_ID, 'ttl_minutes': arguments.ttl_minutes, 'processes': {},
+                  'launcher': {'pid': os.getpid(), 'started': process_started(os.getpid())}}
+    # The folder comes last, and into the record at once: nothing can fail
+    # between the two and leave a folder that no run names.
+    scratch = Path(os.path.realpath(tempfile.mkdtemp(prefix='verify-foundry-%s-' % run.id)))
+    run.record['scratch'] = str(scratch)
+    run.save()
+    try:
+        for name in ('bin', 'tls', 'tls/no-certs', 'logs', 'aws', 'home'):
+            (scratch / name).mkdir(mode=0o700)
+        make_certificates(run)
+        build_controller(run)
+        start_standins(run, arguments.ttl_minutes)
+        run.record['status'] = 'live'
+        run.save()
+        self_check(run)
+    except Failure as failure:
+        run.record['status'] = 'failed'
+        run.record['failure'] = str(failure)
+        run.save()
+        stop(run)
+        raise Failure('%s\nThe run was cleaned up. Its logs are in %s'
+                      % (failure, (run.evidence / 'logs').relative_to(REPO)))
+    print('\nRun %s is live.' % run.id)
+    print('  controller on its local port: %s' % run.record['url'])
+    print('  controller on Lambda:         control-foundry invoke METHOD PATH')
+    print('  stand-in host:                %s, stopped' % INSTANCE_ID)
+    print('  evidence:                     %s' % run.evidence.relative_to(REPO))
+    print('  it cleans itself up after %g minutes; clean it up sooner with: control-foundry cleanup --run %s'
+          % (arguments.ttl_minutes, run.id))
+    for other in Run.every():
+        if other.id != run.id and other.condition() == 'stale':
+            print('  note: ' + STALE % (other.id, other.id))
+    return 0
+
+
+# doctor
+
+
+def listed_as(run, zone, language):
+    """What control-foundry runs says of this run to a caller in another time
+    zone and language: another agent's shell, or a cleanup from cron."""
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), 'runs'], capture_output=True, text=True,
+                            env=dict(os.environ, TZ=zone, LC_ALL=language))
+    for line in result.stdout.splitlines():
+        if line.startswith(run.id):
+            return line.split()[1]
+    return 'nothing'
+
+
+def command_doctor(arguments):
+    run = Run.select(arguments, live=False)
+    checks = []
+
+    def check(name, passed, detail):
+        checks.append((name, bool(passed), detail))
+        return passed
+
+    status = run.record.get('status')
+    usable = check('run record', status == 'live', 'status %s, started %s' % (status, run.record.get('started')))
+    if usable:
+        usable = check('scratch folder', run.scratch.is_dir(), str(run.scratch))
+    if usable:
+        for name, process in sorted(run.record['processes'].items()):
+            started = process_started(process['pid'])
+            usable &= bool(check('process ' + name, started is not None and started == process['started'],
+                                 'pid %d %s' % (process['pid'], 'is ours' if started == process['started']
+                                                else 'is gone' if started is None else 'belongs to another program')))
+    if usable:
+        seen = [listed_as(run, zone, language) for zone, language in (('UTC', 'C'), ('Asia/Tokyo', 'de_DE.UTF-8'))]
+        check('live in any time zone and language', seen == ['live', 'live'], 'control-foundry runs lists it as '
+              + ' and '.join(seen))
+    if usable:
+        binary = run.scratch / 'bin' / 'controller'
+        check('build is of these sources',
+              sha256_file(binary) == run.record['controller_sha256'] and source_fingerprint() == run.record['sources'],
+              'cmd/, internal/, go.mod and go.sum are as they were at launch'
+              if source_fingerprint() == run.record['sources']
+              else 'the Go sources changed after launch: clean up and launch again')
+        try:
+            before = run.control('GET', '/state')
+            world = before['world']
+            exited = {name: controller['exit_code'] for name, controller in before['controllers'].items()
+                      if controller['exit_code'] is not None}
+            check('both controllers are running', not exited,
+                  'neither has exited' if not exited else ', '.join(
+                      'the %s controller exited with status %s' % item for item in sorted(exited.items()))
+                  + ': read logs/controller-*.log in the evidence after cleanup')
+            with OwnReads(run) as reads:
+                status_code, _, _ = reads.ask('listener', 'GET', '/healthz')
+                check('local port answers', status_code == 204,
+                      'GET %s/healthz -> %d' % (run.record['url'], status_code))
+                status_code, _, body = reads.ask('listener', 'GET', '/server')
+                expected = 404 if world['host'] in ('absent', 'terminated') else 200
+                observed = (answer_of(body).get('checks') or {}).get('host')
+                after = run.control('GET', '/state')
+                faulted = 'DescribeInstances' in world['faults']
+                check('controller reads the stand-in host',
+                      after['calls'] > before['calls'] and (faulted or (
+                          status_code == expected and (expected == 404 or observed == world['host']))),
+                      'stand-in host %s, GET /server -> %d%s, %d AWS calls reached the stand-in'
+                      % (world['host'], status_code, ' checks.host %s' % observed if observed else '',
+                         after['calls'] - before['calls']))
+                status_code, _, _ = reads.ask('lambda', 'GET', '/healthz')
+                check('controller on Lambda answers', status_code == 204, 'GET /healthz -> %d' % status_code)
+            check('doctor left the stand-in host as it was', after['world'] == world,
+                  ('the change that waits (%s) still waits' % world['deferred'] if world['deferred']
+                   else 'nothing changed') if after['world'] == world
+                  else 'it was: %s; it is: %s' % ('; '.join(world_lines(world)),
+                                                   '; '.join(world_lines(after['world']))))
+            check('nothing reached outside the stand-ins', not after['blocked'],
+                  'no refused attempts' if not after['blocked']
+                  else 'refused: ' + ', '.join(entry['target'] for entry in after['blocked']))
+        except Failure as failure:
+            check('stand-ins answer', False, str(failure))
+    passed = all(result for _, result, _ in checks)
+    lines = ['%s  %s: %s' % ('PASS' if result else 'FAIL', name, detail) for name, result, detail in checks]
+    if status != 'live':
+        print('\n'.join(lines))
+        print('Run %s is not live. Start a new one with: control-foundry launch' % run.id)
+        return 1
+    run.step('doctor', None, 'the run is worth driving' if passed else 'the run is not worth driving',
+             lines, 'PASS' if passed else 'FAIL')
+    if not passed:
+        print('Clean this run up and launch again: control-foundry cleanup --run %s' % run.id)
+    return 0 if passed else 1
+
+
+# world
+
+
+def command_world(arguments):
+    run = Run.select(arguments)
+    action = arguments.action
+    if action == 'show':
+        print('\n'.join(world_lines(run.control('GET', '/state')['world'])))
+        return 0
+    if action == 'reset':
+        change = {'op': 'reset'}
+    elif action == 'host':
+        change = {'op': 'host', 'state': arguments.state, 'launched_ago': arguments.launched_ago,
+                  'no_launch_time': arguments.no_launch_time, 'after': arguments.after}
+    elif action == 'agent':
+        change = {'op': 'agent', 'value': arguments.value}
+    elif action == 'join-page':
+        change = {'op': 'join-page', 'value': arguments.value}
+    elif action == 'stop-command':
+        change = {'op': 'stop-command', 'status': arguments.status, 'requested_ago': arguments.requested_ago,
+                  'document': arguments.document, 'command_id': arguments.command_id, 'instance': arguments.instance}
+    elif action == 'tag':
+        change = {'op': 'tag', 'key': arguments.key, 'value': arguments.value}
+    else:
+        change = {'op': 'fault', 'operation': arguments.operation, 'code': arguments.code, 'http': arguments.http}
+    world = run.control('POST', '/world', change)['world']
+    if action == 'reset':
+        mark_reset(run)
+    run.step('world', arguments.label, typed().split(' ', 1)[1], world_lines(world))
+    return 0
+
+
+# request and invoke
+
+
+def request_headers(arguments):
+    headers = []
+    for header in arguments.header or []:
+        name, separator, value = header.partition(':')
+        if not separator:
+            raise Failure('Write a header as "Name: value", not %r' % header)
+        headers.append((name.strip(), value.strip()))
+    body = None
+    if arguments.json is not None:
+        body = arguments.json
+        if not any(name.lower() == 'content-type' for name, _ in headers):
+            headers.append(('Content-Type', 'application/json'))
+    elif arguments.body is not None:
+        body = arguments.body
+    return headers, body
+
+
+def ask(run, via, method, path, headers=(), body=None, caller='site', member=None):
+    """One request to the controller: (status, headers, body text)."""
+    if via == 'listener':
+        return ask_listener(run, method, path, list(headers), body)
+    return ask_lambda(run, method, path, list(headers), body, caller, member)
+
+
+def ask_listener(run, method, path, headers, body):
+    """As curl would ask the local port: no browser headers unless given."""
+    port = run.record['ports']['controller']
+    names = {name.lower() for name, _ in headers}
+    if 'host' not in names:
+        headers.insert(0, ('Host', '127.0.0.1:%d' % port))
+    data = None if body is None else body.encode()
+    if data is not None and 'content-length' not in names:
+        headers.append(('Content-Length', str(len(data))))
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+    try:
+        connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for name, value in headers:
+            connection.putheader(name, value)
+        connection.endheaders(data)
+        response = connection.getresponse()
+        text = response.read().decode('utf-8', 'replace')
+        return response.status, response.getheaders(), text
+    except OSError as error:
+        raise Failure('The controller on %s did not answer (%s). Run: control-foundry doctor'
+                      % (run.record['url'], error))
+    finally:
+        connection.close()
+
+
+def function_url_event(method, path, headers, body, caller, member):
+    """The event a Function URL hands the function (payload format 2.0). AWS
+    fills in requestContext.authorizer.iam after it checks the signature."""
+    raw_path, _, query = path.partition('?')
+    sent = {name.lower(): value for name, value in headers}
+    sent.setdefault('host', FUNCTION_URL_HOST)
+    if member is not None:
+        sent['x-lobby-member'] = member
+    now = utc_now()
+    context = {
+        'accountId': ACCOUNT, 'apiId': 'verifyfoundry', 'domainName': FUNCTION_URL_HOST,
+        'domainPrefix': 'verifyfoundry', 'requestId': str(uuid.uuid4()), 'routeKey': '$default',
+        'stage': '$default', 'time': now.strftime('%d/%b/%Y:%H:%M:%S +0000'),
+        'timeEpoch': int(now.timestamp() * 1000),
+        'http': {'method': method, 'path': raw_path, 'protocol': 'HTTP/1.1', 'sourceIp': '203.0.113.10',
+                 'userAgent': 'verify-foundry'},
+    }
+    arn = CALLERS.get(caller, caller)
+    if arn:
+        context['authorizer'] = {'iam': {'accountId': ACCOUNT, 'userArn': arn}}
+    event = {'version': '2.0', 'routeKey': '$default', 'rawPath': raw_path, 'rawQueryString': query,
+             'headers': sent, 'requestContext': context, 'isBase64Encoded': False}
+    if body is not None:
+        event['body'] = body
+    return event
+
+
+def ask_lambda(run, method, path, headers, body, caller, member):
+    event = function_url_event(method, path, headers, body, caller, member)
+    answer = run.control('POST', '/invoke', {'event': event}, timeout=40)['result']
+    if answer['kind'] != 'response':
+        raise Failure('The function failed instead of answering: ' + answer['body'])
+    try:
+        response = json.loads(answer['body'])
+        return int(response['statusCode']), sorted((response.get('headers') or {}).items()), response.get('body', '')
+    except (ValueError, KeyError, TypeError):
+        raise Failure('The function answered something a Function URL could not return: ' + answer['body'])
+
+
+def answer_of(text):
+    """The JSON object in an answer's body, or an empty one."""
+    try:
+        answer = json.loads(text)
+    except ValueError:
+        return {}
+    return answer if isinstance(answer, dict) else {}
+
+
+def exchange_lines(method, path, headers, body, status, answered, text):
+    lines = ['> %s %s' % (method, path)] + ['> %s: %s' % header for header in headers]
+    if body is not None:
+        lines += ['>', '> ' + body]
+    lines.append('< HTTP %d' % status)
+    lines += ['< %s: %s' % header for header in answered if header[0].lower() != 'date']
+    if text:
+        lines += ['<', '< ' + text.strip()]
+    return lines
+
+
+def log_matches(entries, condition):
+    """The log lines that meet a log condition: that msg, and each field with that value."""
+    message, wanted = condition
+    return [entry for entry in entries if entry.get('msg') == message
+            and all(str(entry.get(key)) == value for key, value in wanted.items())]
+
+
+def log_wanted(condition):
+    """A log condition in words: (msg, fields as text)."""
+    return condition[0], ','.join('%s=%s' % item for item in condition[1].items()) or 'any fields'
+
+
+def call_has(call, wanted):
+    """Whether an AWS call carries these parameters. A list is written with + between its items."""
+    for key, value in wanted.items():
+        saw = call['params'].get(key)
+        if isinstance(saw, list):
+            saw = '+'.join(str(item) for item in saw)
+        if saw is None or str(saw) != value:
+            return False
+    return True
+
+
+def exchange_results(arguments, status, answered, text, window, took):
+    """Each --expect-... of a request or an invoke as (what, passed, saw). They
+    check this one exchange: the answer, the AWS calls the controller made for
+    it and the log lines it wrote for it."""
+    results = []
+    answer = answer_of(text)
+    if arguments.expect_status is not None:
+        results.append(('the answer is HTTP %d' % arguments.expect_status, status == arguments.expect_status,
+                        'HTTP %d' % status))
+    if arguments.expect_seconds is not None:
+        low, high = arguments.expect_seconds
+        results.append(('the answer took %g to %g seconds' % (low, high), low <= took <= high, '%.1f' % took))
+    if arguments.expect_code is not None:
+        results.append(('the answer\'s code is %s' % arguments.expect_code,
+                        answer.get('code') == arguments.expect_code, answer.get('code')))
+    if arguments.expect_state is not None:
+        results.append(('the answer\'s state is %s' % arguments.expect_state,
+                        answer.get('state') == arguments.expect_state, answer.get('state')))
+    for key, value in sorted((arguments.expect_checks or {}).items()):
+        saw = (answer.get('checks') or {}).get(key)
+        results.append(('the answer\'s checks.%s is %s' % (key, value), saw == value, saw))
+    for needle in arguments.expect_body or []:
+        results.append(('the answer\'s body has %r' % needle, needle in text,
+                        'it' if needle in text else 'no such text'))
+    for needle in arguments.expect_absent or []:
+        results.append(('the answer\'s body does not have %r' % needle, needle not in text,
+                        'it in the body' if needle in text else 'no such text'))
+    for name, value in arguments.expect_header or []:
+        seen = [found for key, found in answered if key.lower() == name.lower()]
+        results.append(('the answer carries %s: %s' % (name, value), value in seen,
+                        ', '.join(seen) or 'no such header'))
+    if arguments.expect_calls is not None:
+        calls = window.aws_calls()
+        if not arguments.expect_calls:
+            results.append(('the controller made no AWS call for this request', not calls,
+                            ', '.join(call['operation'] for call in calls) or 'none'))
+        for operation, count in sorted(arguments.expect_calls.items()):
+            saw = sum(1 for call in calls if call['operation'] == operation)
+            results.append(('%s calls for this request: %d' % (operation, count), saw == count, saw))
+    for operation, wanted in arguments.expect_call or []:
+        made = [call for call in window.aws_calls() if call['operation'] == operation]
+        results.append(('a %s call for this request has %s' % (operation, ','.join('%s=%s' % item
+                                                                                  for item in wanted.items())),
+                        any(call_has(call, wanted) for call in made),
+                        '%d such calls: %s' % (len(made), '; '.join(json.dumps(call['params'], sort_keys=True)
+                                                                    for call in made) or 'none')))
+    entries = window.entries()
+    for condition in arguments.expect_log or []:
+        matches = log_matches(entries, condition)
+        results.append(('a %s log line for this request has %s' % log_wanted(condition), bool(matches),
+                        '%d such lines' % len(matches)))
+    refused = window.refused()
+    if refused:
+        results.append(('nothing tried to reach outside the stand-ins', False, ', '.join(refused)))
+    return results
+
+
+def verdict_lines(results):
+    """The verdict of a step's checks, and the line for each: (None, []) when it has none."""
+    if not results:
+        return None, []
+    lines = ['%s  %s (saw %s)' % ('PASS' if passed else 'FAIL', what, saw) for what, passed, saw in results]
+    return ('PASS' if all(passed for _, passed, _ in results) else 'FAIL'), lines + ['']
+
+
+def command_request(arguments):
+    run = Run.select(arguments)
+    headers, body = request_headers(arguments)
+    window = Window(run)
+    began = time.monotonic()
+    status, answered, text = ask_listener(run, arguments.method, arguments.path, headers, body)
+    took = time.monotonic() - began
+    lines = exchange_lines(arguments.method, arguments.path, headers, body, status, answered, text)
+    lines += window.lines()
+    verdict, checked = verdict_lines(exchange_results(arguments, status, answered, text, window, took))
+    run.step('request', arguments.label, '%s %s on the local port -> %d' % (arguments.method, arguments.path, status),
+             checked + lines, verdict)
+    return 1 if verdict == 'FAIL' else 0
+
+
+def command_invoke(arguments):
+    run = Run.select(arguments)
+    headers, body = request_headers(arguments)
+    window = Window(run)
+    began = time.monotonic()
+    status, answered, text = ask_lambda(run, arguments.method, arguments.path, headers, body,
+                                        arguments.caller, arguments.member)
+    took = time.monotonic() - began
+    shown = list(headers)
+    if arguments.member is not None:
+        shown.append(('X-Lobby-Member', arguments.member))
+    lines = ['caller AWS verified: %s' % (CALLERS.get(arguments.caller, arguments.caller) or 'none (unsigned)')]
+    lines += exchange_lines(arguments.method, arguments.path, shown, body, status, answered, text)
+    lines += window.lines(settle='lambda')
+    verdict, checked = verdict_lines(exchange_results(arguments, status, answered, text, window, took))
+    run.step('invoke', arguments.label, '%s %s on Lambda as %s -> %d'
+             % (arguments.method, arguments.path, arguments.caller, status), checked + lines, verdict)
+    return 1 if verdict == 'FAIL' else 0
+
+
+# expect
+
+
+def logs_since_reset(run):
+    """What the controllers logged since the last world reset for the requests
+    that were driven: the lines control-foundry's own reads left are cut out."""
+    marks = read_marks(run)
+    entries, text = [], ''
+    for name, path in run.controller_logs().items():
+        start = position = marks.get(name, 0)
+        with open(path, 'rb') as stream:
+            stream.seek(start)
+            content = stream.read()
+        kept = []
+        for begin, end in sorted(marks.get('skip', {}).get(name, [])):
+            if end > position:
+                kept.append(content[position - start:max(begin, position) - start])
+                position = end
+        kept.append(content[position - start:])
+        content = b''.join(kept).decode('utf-8', 'replace')
+        text += content
+        for line in content.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+    return entries, text
+
+
+def command_expect(arguments):
+    run = Run.select(arguments)
+    wanted_checks = arguments.checks or {}
+    observe = bool(wanted_checks) or any(value is not None for value in (arguments.state, arguments.status,
+                                                                         arguments.code))
+    if not (observe or arguments.calls is not None or arguments.world or arguments.tagged or arguments.log
+            or arguments.never_logged):
+        raise Failure('expect needs something to check: --state, --checks, --status, --code, --calls, '
+                      '--world, --tagged, --log or --never-logged')
+    results, lines = [], []
+
+    def result(name, passed, saw):
+        results.append(bool(passed))
+        lines.append('%s  %s (saw %s)' % ('PASS' if passed else 'FAIL', name, saw))
+
+    window = Window(run)
+    if observe:
+        # This read is control-foundry's own: it sets off no waiting world
+        # change, and --calls, --log and --never-logged below leave it out.
+        with OwnReads(run) as reads:
+            status, answered, text = reads.ask(arguments.via, 'GET', '/server')
+        answer = answer_of(text)
+        if arguments.state is not None:
+            result('state is %s' % arguments.state, status == 200 and answer.get('state') == arguments.state,
+                   answer.get('state') if status == 200 else 'HTTP %d %s' % (status, text.strip()))
+        for key, value in sorted(wanted_checks.items()):
+            saw = (answer.get('checks') or {}).get(key)
+            result('checks.%s is %s' % (key, value), saw == value, saw)
+        if arguments.status is not None:
+            result('GET /server answers %d' % arguments.status, status == arguments.status, status)
+        if arguments.code is not None:
+            result('code is %s' % arguments.code, answer.get('code') == arguments.code, answer.get('code'))
+    state = run.control('GET', '/state')
+    world = state['world']
+    if arguments.calls is not None:
+        calls = [call for call in run.control('GET', '/calls?since=%d' % state['reset_call'])
+                 if not call.get('quiet')]
+        if not arguments.calls:
+            result('no AWS call since the last world reset', not calls,
+                   ', '.join(call['operation'] for call in calls) or 'none')
+        for operation, count in sorted(arguments.calls.items()):
+            saw = sum(1 for call in calls if call['operation'] == operation)
+            result('%s calls since the last world reset: %d' % (operation, count), saw == count, saw)
+    held = {'host': world['host'], 'agent': world['agent'], 'join-page': world['join_page'],
+            'stop-command': world['stop_command']['status'] if world['stop_command'] else 'none'}
+    for key, value in sorted((arguments.world or {}).items()):
+        if key not in held:
+            raise Failure('--world takes host, agent, join-page and stop-command, not %r' % key)
+        result('the stand-in holds %s %s' % (key, value), held[key] == value, held[key])
+    for tag in arguments.tagged or []:
+        result('the stand-in host carries the tag %s' % tag, tag in world['tags'],
+               world['tags'].get(tag, 'no such tag'))
+    entries, logged = logs_since_reset(run)
+    for condition in arguments.log or []:
+        matches = log_matches(entries, condition)
+        result('a %s log line has %s' % log_wanted(condition), matches, '%d such lines' % len(matches))
+    for needle in arguments.never_logged or []:
+        result('the controllers never logged %r' % needle, needle not in logged,
+               'it in the log' if needle in logged else 'no such text')
+    refused = window.refused()
+    if refused:
+        result('nothing tried to reach outside the stand-ins', False, ', '.join(refused))
+    passed = all(results)
+    if observe:
+        lines += ['', 'the read behind this check, through the %s:' % arguments.via]
+        lines += exchange_lines('GET', '/server', [], None, status, answered, text)
+        lines += window.lines(settle='local' if arguments.via == 'listener' else 'lambda')
+    lines += ['', 'the stand-in host, as EC2 and Systems Manager now hold it:']
+    lines += ['  ' + line for line in world_lines(world)]
+    run.step('expect', arguments.label, 'the end state is there' if passed else 'the end state is NOT there',
+             lines, 'PASS' if passed else 'FAIL')
+    return 0 if passed else 1
+
+
+# cli, fixture, tree
+
+
+def cli_environment(run):
+    """What a command run through cli gets: the caller's PATH, home folder and
+    locale and nothing else of the caller's, so no token or key reaches the
+    command or the evidence; the run's paths; and the stand-ins in place of
+    AWS and as the only proxy, so a program that honors proxy settings can
+    reach nothing but this computer."""
+    environment = {key: value for key, value in os.environ.items()
+                   if key in CLI_KEEPS or key.startswith('LC_')}
+    aws = 'http://127.0.0.1:%d' % run.record['ports']['aws']
+    environment.update({
+        'VF_RUN': run.id, 'VF_REPO': str(REPO), 'VF_SCRATCH': str(run.scratch),
+        'VF_EVIDENCE': str(run.evidence), 'VF_URL': run.record['url'],
+        'VF_CONTROLLER': str(run.scratch / 'bin' / 'controller'),
+        'AWS_ENDPOINT_URL': aws, 'AWS_IGNORE_CONFIGURED_ENDPOINT_URLS': 'false',
+        'AWS_ACCESS_KEY_ID': 'standin', 'AWS_SECRET_ACCESS_KEY': 'standin',
+        'AWS_CONFIG_FILE': str(run.scratch / 'aws' / 'config'),
+        'AWS_SHARED_CREDENTIALS_FILE': str(run.scratch / 'aws' / 'credentials'),
+        'AWS_EC2_METADATA_DISABLED': 'true',
+        'PYTHONDONTWRITEBYTECODE': '1',
+    })
+    # curl reads the lower-case names, Go and Python both.
+    for name, value in (('https_proxy', aws), ('http_proxy', aws), ('all_proxy', aws),
+                        ('no_proxy', '127.0.0.1,localhost')):
+        environment[name] = environment[name.upper()] = value
+    return environment
+
+
+def command_cli(arguments):
+    run = Run.select(arguments)
+    window = Window(run)
+    started = time.monotonic()
+    process = subprocess.Popen(['sh', '-c', arguments.command], cwd=str(REPO), env=cli_environment(run),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, errors='replace', start_new_session=True)
+    try:
+        output, errors = process.communicate(timeout=arguments.timeout)
+        code = process.returncode
+        note = ''
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        output, errors = process.communicate()
+        code, note = 124, ' (stopped after %d seconds)' % arguments.timeout
+    lines = ['$ ' + arguments.command, 'exit %d%s, %.1f seconds' % (code, note, time.monotonic() - started),
+             'stdout:'] + ['  ' + line for line in output.splitlines()]
+    lines += ['stderr:'] + ['  ' + line for line in errors.splitlines()]
+    results = []
+    if arguments.expect_exit is not None:
+        results.append(('exit status is %d' % arguments.expect_exit, code == arguments.expect_exit, code))
+    for needle in arguments.expect_stdout or []:
+        results.append(('stdout has %r' % needle, needle in output, 'it' if needle in output else 'no such text'))
+    for needle in arguments.expect_stderr or []:
+        results.append(('stderr has %r' % needle, needle in errors, 'it' if needle in errors else 'no such text'))
+    refused = window.refused()
+    if refused:
+        lines += ['REFUSED, the command tried to reach outside the stand-ins:'] + ['  ' + target for target in refused]
+        results.append(('nothing tried to reach outside the stand-ins', False, ', '.join(refused)))
+    verdict = None
+    if results:
+        passed = all(result for _, result, _ in results)
+        verdict = 'PASS' if passed else 'FAIL'
+        lines += [''] + ['%s  %s (saw %s)' % ('PASS' if result else 'FAIL', name, saw)
+                         for name, result, saw in results]
+    shown = arguments.command if len(arguments.command) <= 72 else arguments.command[:69] + '...'
+    run.step('cli', arguments.label, 'exit %d%s: %s' % (code, note, shown), lines, verdict)
+    if results:
+        return 0 if verdict == 'PASS' else 1
+    return code
+
+
+def fixture_git(checkout, *arguments):
+    result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=verify-foundry',
+                             '-c', 'user.email=verify-foundry@example.invalid', '-c', 'commit.gpgsign=false',
+                             *arguments], cwd=str(checkout), capture_output=True, text=True)
+    if result.returncode:
+        raise Failure('git %s failed in the fixture checkout: %s' % (arguments[0], result.stderr.strip()))
+    return result.stdout.strip()
+
+
+def repository_tests():
+    """The repo's own test modules, for the stand-ins and synthetic pins they
+    already keep in step with the host tooling."""
+    for folder in ('tests', 'host'):
+        if str(REPO / folder) not in sys.path:
+            sys.path.insert(0, str(REPO / folder))
+
+
+def fixture_render_checkout(run, target):
+    """A clean Git checkout holding this working tree's host/ folder, and a
+    complete manifest pinned to its commit, as tests/test_render_revision.py
+    makes them. render.py refuses a checkout with uncommitted changes, so it
+    can't be run from a working tree under change."""
+    repository_tests()
+    from test_host import manifest
+    checkout = target / 'checkout'
+    shutil.copytree(REPO / 'host', checkout / 'host', ignore=shutil.ignore_patterns('__pycache__'))
+    # As in tests/test_render_revision.py: *.ignored lets a recipe drop a file Git ignores into host/templates.
+    (checkout / '.gitignore').write_text('__pycache__/\n*.ignored\n')
+    fixture_git(checkout, 'init', '--quiet')
+    fixture_git(checkout, 'add', '.')
+    fixture_git(checkout, 'commit', '--quiet', '-m', 'Stand-in checkout for verify-foundry')
+    value = manifest()
+    value['setup_revision'] = fixture_git(checkout, 'rev-parse', 'HEAD')
+    (target / 'manifest.json').write_text(json.dumps(value, indent=2) + '\n')
+    value['setup_revision'] = '0' * 40
+    (target / 'manifest-wrong-revision.json').write_text(json.dumps(value, indent=2) + '\n')
+    return ['checkout (clean, holds this working tree\'s host/): $VF_SCRATCH/render/checkout',
+            'complete manifest pinned to its commit: $VF_SCRATCH/render/manifest.json',
+            'the same manifest pinned to another commit: $VF_SCRATCH/render/manifest-wrong-revision.json',
+            'pins are synthetic, from tests/test_host.py: no deployed host or world']
+
+
+def fixture_recovery_set(run, target):
+    """A complete recovery set of synthetic files, captured by host/recovery.py
+    with the stand-ins of tests/test_recovery.py: capture itself runs only as
+    root on the host."""
+    repository_tests()
+    import test_recovery
+    case = test_recovery.RecoveryTest('test_help_does_not_touch_host')
+    case.setUp()
+    try:
+        checksum = case.capture()
+        shutil.copytree(case.output, target / 'set', symlinks=True)
+        revision = case.value['setup_revision']
+        worlds = case.value['worlds']
+    finally:
+        case.doCleanups()
+    (target / 'sha256').write_text(checksum + '\n')
+    (target / 'setup-revision').write_text(revision + '\n')
+    return ['recovery set: $VF_SCRATCH/recovery/set',
+            'its manifest checksum, as capture printed it: $VF_SCRATCH/recovery/sha256 (%s)' % checksum,
+            'the setup revision its Git bundle holds: $VF_SCRATCH/recovery/setup-revision',
+            'worlds in it: %s. Every file is synthetic, from tests/test_recovery.py' % ', '.join(worlds)]
+
+
+FIXTURES = {'render-checkout': ('render', fixture_render_checkout),
+            'recovery-set': ('recovery', fixture_recovery_set)}
+
+
+def command_fixture(arguments):
+    run = Run.select(arguments)
+    folder, make = FIXTURES[arguments.name]
+    target = run.scratch / folder
+    if target.exists():
+        if not arguments.fresh:
+            raise Failure('%s already exists. Make it again with: control-foundry fixture %s --fresh'
+                          % (target, arguments.name))
+        shutil.rmtree(target)
+    target.mkdir(mode=0o700)
+    lines = make(run, target)
+    run.step('fixture', arguments.name, 'made the %s fixture in the run\'s scratch folder' % arguments.name,
+             lines + ['$VF_SCRATCH is ' + str(run.scratch)])
+    return 0
+
+
+def command_tree(arguments):
+    run = Run.select(arguments)
+    root = REPO / arguments.directory.replace('$VF_SCRATCH', str(run.scratch))
+    if not root.is_dir():
+        run.step('tree', arguments.label, 'no such directory', [str(root) + ' is not a directory'], 'FAIL')
+        return 1
+    lines, modes, links = [str(root)], {'dir': {'.': '%04o' % stat.S_IMODE(root.lstat().st_mode)}, 'file': {}}, {}
+    for path in sorted(root.rglob('*'), key=lambda item: str(item.relative_to(root))):
+        if '.git' in path.relative_to(root).parts:
+            continue
+        info = path.lstat()
+        mode = '%04o' % stat.S_IMODE(info.st_mode)
+        name = str(path.relative_to(root))
+        if stat.S_ISLNK(info.st_mode):
+            links[name] = os.readlink(path)
+            lines.append('  link %s  %s -> %s' % (mode, name, os.readlink(path)))
+        elif stat.S_ISDIR(info.st_mode):
+            modes['dir'][name] = mode
+            lines.append('  dir  %s  %s/' % (mode, name))
+        else:
+            modes['file'][name] = mode
+            lines.append('  file %s  %s  %d bytes  sha256 %s' % (mode, name, info.st_size, sha256_file(path)[:16]))
+    results = []
+    named = arguments.expect or {}
+    for name, mode in sorted(named.items()):
+        results.append(('file %s has mode %s' % (name, mode), modes['file'].get(name) == mode,
+                        modes['file'].get(name, 'no such file')))
+    for kind, mode in (('file', arguments.expect_files_mode), ('dir', arguments.expect_dirs_mode)):
+        if mode is not None:
+            others = {name: saw for name, saw in modes[kind].items() if kind == 'dir' or name not in named}
+            wrong = ['%s %s' % item for item in sorted(others.items()) if item[1] != mode]
+            results.append(('every %s%s has mode %s' % ('directory' if kind == 'dir' else 'file',
+                                                        ' not named above' if kind == 'file' and named else '', mode),
+                            bool(others) and not wrong, ', '.join(wrong) or '%d of them' % len(others)))
+    for name, target in arguments.expect_link or []:
+        results.append(('%s links to %s' % (name, target), links.get(name) == target,
+                        links.get(name, 'no such link')))
+    for name in arguments.expect_dir or []:
+        results.append(('there is a directory %s' % name, name in modes['dir'],
+                        'it' if name in modes['dir'] else 'no such directory'))
+    if arguments.expect_files is not None:
+        results.append(('there are %d files' % arguments.expect_files, len(modes['file']) == arguments.expect_files,
+                        len(modes['file'])))
+    verdict, checked = verdict_lines(results)
+    run.step('tree', arguments.label, '%d entries under %s' % (len(lines) - 1, root.name), checked + lines, verdict)
+    return 1 if verdict == 'FAIL' else 0
+
+
+# evidence and cleanup
+
+
+def collect_logs(run):
+    """Copy the run's logs out of the scratch folder, which cleanup removes."""
+    source = run.scratch / 'logs'
+    if not source.is_dir():
+        return
+    target = run.evidence / 'logs'
+    target.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source.iterdir()):
+        if path.is_file():
+            shutil.copyfile(path, target / path.name)
+
+
+def write_summary(run):
+    record = run.record
+    steps = []
+    index = run.evidence / 'steps.jsonl'
+    if index.exists():
+        steps = [json.loads(line) for line in index.read_text().splitlines() if line.strip()]
+    lines = ['# verify-foundry run %s' % run.id, '',
+             '- Checkout: `%s` at `%s`, %d files changed since that commit'
+             % (record['repo'], record.get('head', '?')[:12], len(record.get('changed_files', []))),
+             '- Started %s, status %s%s' % (record['started'], record['status'],
+                                            ', ended %s' % record['ended'] if record.get('ended') else ''),
+             '- Controller: `./cmd/lambda` built for this computer, sha256 `%s`'
+             % record.get('controller_sha256', 'not built')[:23],
+             '- Stand-ins: EC2 and Systems Manager, the join page and the Lambda Runtime API, all on 127.0.0.1. '
+             'No AWS credentials were used and the real host was never asked.',
+             '- Tools: %s' % '; '.join('%s' % value for _, value in sorted(record.get('tools', {}).items())), '',
+             '| Step | What | Result | File |', '|---|---|---|---|']
+    for step in steps:
+        what = step['kind'] + (' [%s]' % step['label'] if step.get('label') else '')
+        lines.append('| %03d | %s: %s | %s | `%s` |' % (step['step'], what, step['summary'].replace('|', '/'),
+                                                        step.get('verdict') or '', step['file']))
+    verdicts = [step.get('verdict') for step in steps]
+    lines += ['', '%d steps. Checks passed: %d. Checks failed: %d. A check made before the action is meant '
+              'to fail: read its label.' % (len(steps), verdicts.count('PASS'), verdicts.count('FAIL')),
+              '', 'Logs: `logs/controller-local.log`, `logs/controller-lambda.log`, `logs/aws-calls.jsonl` '
+              '(every call the controllers made), `logs/join-page.jsonl`, `logs/blocked.jsonl` (only if something '
+              'tried to leave the stand-ins), `logs/build.log`, `logs/standin.log`.']
+    (run.evidence / 'summary.md').write_text('\n'.join(lines) + '\n')
+
+
+def command_evidence(arguments):
+    run = Run.select(arguments, live=False)
+    collect_logs(run)
+    write_summary(run)
+    print((run.evidence / 'summary.md').read_text())
+    print('evidence folder: %s' % run.evidence.relative_to(REPO))
+    return 0
+
+
+def stop(run, ended_as='cleaned'):
+    """Stop what this run started, and only that: each PID is checked against
+    the start time recorded at launch before it is signalled."""
+    report = []
+    collect_logs(run)
+    processes = run.record.get('processes', {})
+    ours, unsure = {}, []
+    for name, process in processes.items():
+        started = process_started(process['pid'])
+        if started is None:
+            report.append('%s (pid %d) had already stopped' % (name, process['pid']))
+        elif started == process['started']:
+            ours[name] = process['pid']
+        elif run.runs(process):
+            unsure.append('%s: pid %d runs from this run\'s scratch folder, but its start time reads %r and not %r'
+                          % (name, process['pid'], started, process['started']))
+        else:
+            report.append('%s: pid %d now belongs to another program, left alone' % (name, process['pid']))
+    if unsure:
+        # It is this run's, or so like it that nothing may be taken from under it.
+        return report + unsure + ['NOTHING WAS STOPPED OR REMOVED: the run still runs. Read the lines above.'], False
+    # The stand-ins stop the controllers they started, so ask them first; then
+    # whatever is left is asked itself, and killed only if it still won't stop.
+    for wanted, names, wait in ((signal.SIGTERM, ['standin'], 10), (signal.SIGTERM, None, 5),
+                                (signal.SIGKILL, None, 5)):
+        for name in [name for name in ours if names is None or name in names]:
+            if process_started(ours[name]) == processes[name]['started']:
+                try:
+                    os.kill(ours[name], wanted)
+                except ProcessLookupError:
+                    pass
+        deadline = time.monotonic() + wait
+        while ours and time.monotonic() < deadline:
+            for name in [name for name, pid in ours.items() if process_started(pid) != processes[name]['started']]:
+                report.append('stopped %s (pid %d)' % (name, ours.pop(name)))
+            time.sleep(0.1)
+        if not ours:
+            break
+    for name, pid in ours.items():
+        report.append('COULD NOT STOP %s (pid %d)' % (name, pid))
+    collect_logs(run)
+    scratch = run.record.get('scratch')
+    if scratch and Path(scratch).is_dir():
+        shutil.rmtree(scratch)
+        report.append('removed the scratch folder %s' % scratch)
+    if run.record.get('status') != 'failed':
+        run.record['status'] = ended_as
+    run.record['ended'] = rfc3339(utc_now())
+    run.record['cleanup'] = report
+    run.save()
+    write_summary(run)
+    return report, not ours
+
+
+def command_cleanup(arguments):
+    if arguments.stale:
+        # Only runs nothing can drive any more. A run that is still running may
+        # be another agent's, so it is named and left alone.
+        conditions = [(run, run.condition()) for run in Run.every()]
+        runs = [run for run, condition in conditions if condition == 'stale']
+        for run, condition in conditions:
+            if condition in ('live', 'launching'):
+                print('Run %s is still running and was left alone. If it is yours: control-foundry cleanup --run %s'
+                      % (run.id, run.id))
+        if not runs:
+            print('No run in this checkout is stale.')
+            return 0
+    else:
+        runs = [Run.select(arguments, live=False)]
+    clean = True
+    for run in runs:
+        if run.record.get('ended') and not Path(run.record.get('scratch', '')).is_dir():
+            print('Run %s was already cleaned up at %s (%s).' % (run.id, run.record['ended'],
+                                                                run.record.get('status')))
+        else:
+            report, stopped = stop(run, 'expired' if arguments.time_limit else 'cleaned')
+            clean &= stopped
+            print('Run %s:' % run.id)
+            print('\n'.join('  ' + line for line in report))
+        kept = sum(1 for path in run.evidence.rglob('*') if path.is_file())
+        print('  evidence kept: %s (%d files)' % (run.evidence.relative_to(REPO), kept))
+    return 0 if clean else 1
+
+
+def command_runs(arguments):
+    runs = Run.every()
+    if not runs:
+        print('No runs in %s.' % EVIDENCE)
+    for run in runs:
+        condition = run.condition()
+        print('%s  %-9s started %s  %s' % (run.id, condition, run.record.get('started'),
+                                           run.record.get('url', '')))
+        if condition == 'stale':
+            print('  ' + STALE % (run.id, run.id))
+    return 0
+
+
+def parser():
+    top = argparse.ArgumentParser(prog='control-foundry', description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = top.add_subparsers(dest='command', required=True, metavar='COMMAND')
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument('--run', help='the run to act on; needed only when several are live '
+                                      '(or set VERIFY_FOUNDRY_RUN)')
+    labelled = argparse.ArgumentParser(add_help=False, parents=[shared])
+    labelled.add_argument('--label', help='a few words that name this step in the evidence')
+
+    launch = commands.add_parser('launch', help='build the controller, start a run and self-check it')
+    launch.add_argument('--ttl-minutes', type=float, default=120,
+                        help='a run nobody cleaned up cleans itself up after this long (default 120)')
+    launch.set_defaults(handler=command_launch)
+
+    commands.add_parser('doctor', parents=[shared], help='check that the run is worth driving') \
+        .set_defaults(handler=command_doctor)
+
+    world = commands.add_parser('world', help='set what the stand-in host looks like to the controller')
+    actions = world.add_subparsers(dest='action', required=True, metavar='ACTION')
+    actions.add_parser('show', parents=[shared], help='print the stand-in host')
+    actions.add_parser('reset', parents=[labelled],
+                       help='back to the baseline: host stopped, agent online, join page up, no stop, no faults')
+    host = actions.add_parser('host', parents=[labelled], help='the state EC2 reports')
+    host.add_argument('state', choices=['stopped', 'pending', 'running', 'stopping', 'shutting-down',
+                                        'terminated', 'absent'])
+    when = host.add_mutually_exclusive_group()
+    when.add_argument('--launched-ago', type=seconds, metavar='DURATION',
+                      help='how long ago EC2 started the host, such as 90s, 15m or 2h '
+                           '(default: now, when the host starts)')
+    when.add_argument('--no-launch-time', action='store_true', help='EC2 gives no start time')
+    host.add_argument('--after', metavar='OPERATION',
+                      help='make the change right after the controller\'s next call of this AWS operation, '
+                           'such as DescribeInstances: someone else changing the host between two calls')
+    agent = actions.add_parser('agent', parents=[labelled], help='the Systems Manager agent')
+    agent.add_argument('value', choices=['online', 'offline', 'absent'])
+    join = actions.add_parser('join-page', parents=[labelled], help='how Foundry\'s join page answers')
+    join.add_argument('value', choices=['up', 'down', 'bad-gateway', 'license', 'oversize', 'slow', 'untrusted'])
+    stop_command = actions.add_parser('stop-command', parents=[labelled],
+                                      help='what Systems Manager reports for the stop the controller sent')
+    stop_command.add_argument('status', choices=['Pending', 'InProgress', 'Delayed', 'Cancelling', 'Success',
+                                                 'Failed', 'TimedOut', 'Cancelled', 'Unheard-of', 'forget'])
+    stop_command.add_argument('--requested-ago', type=seconds, metavar='DURATION',
+                              help='move the stop to this long ago, to stand in for time passing')
+    stop_command.add_argument('--document', type=some, action=Once, metavar='NAME',
+                              help='the document Systems Manager says the command ran (default foundry-stop)')
+    stop_command.add_argument('--command-id', type=some, action=Once, metavar='ID',
+                              help='the command Systems Manager says the record is about (default the one it is)')
+    stop_command.add_argument('--instance', type=some, action=Once, metavar='ID',
+                              help='the instance Systems Manager says it ran on (default the stand-in host)')
+    tag = actions.add_parser('tag', parents=[labelled], help='write one of the host\'s two stop tags by hand')
+    tag.add_argument('key', choices=['foundry:stop-command', 'foundry:stop-requested'])
+    tag.add_argument('value', type=some)
+    fault = actions.add_parser('fault', parents=[labelled], help='make one AWS operation fail until set to ok')
+    fault.add_argument('operation', choices=['DescribeInstances', 'StartInstances', 'CreateTags',
+                                             'DescribeInstanceInformation', 'SendCommand', 'GetCommandInvocation'])
+    fault.add_argument('code', help='an AWS error code such as UnauthorizedOperation, hang (no answer in time), '
+                                    'or ok to clear the fault')
+    fault.add_argument('--http', type=int, default=400, help='the HTTP status of the error (default 400)')
+    world.set_defaults(handler=command_world)
+
+    for name, handler, text in (('request', command_request, 'ask the controller on its local port, as curl does'),
+                                ('invoke', command_invoke, 'ask the controller on Lambda, as the Function URL does')):
+        sub = commands.add_parser(
+            name, parents=[labelled], help=text,
+            description=text + '. Without an --expect-... option it shows the answer and exits 0 whatever it is. '
+                               'With any, it exits 1 unless every one holds.')
+        sub.add_argument('method', help='GET, HEAD, POST, ...')
+        sub.add_argument('path', help='/server, /server/start, /server/stop, /healthz, ...')
+        body = sub.add_mutually_exclusive_group()
+        body.add_argument('--json', metavar='BODY', help='a JSON body, sent with Content-Type: application/json')
+        body.add_argument('--body', metavar='BODY', help='a body sent as it is')
+        sub.add_argument('--header', action='append', metavar='"Name: value"', help='a request header; repeat it')
+        if name == 'invoke':
+            sub.add_argument('--caller', default='site',
+                             help='who AWS says signed the request: site (default), other-site, operator, '
+                                  'unsigned, or a full session ARN')
+            sub.add_argument('--member', help='the Member the site names in X-Lobby-Member')
+        checks = sub.add_argument_group('checks of this one exchange')
+        checks.add_argument('--expect-status', type=int, action=Once, metavar='STATUS',
+                            help='the HTTP status of the answer')
+        checks.add_argument('--expect-code', type=some, action=Once, metavar='CODE',
+                            help='the code of an error answer, such as no_server')
+        checks.add_argument('--expect-state', type=some, action=Once, metavar='STATE', help='the state in the answer')
+        checks.add_argument('--expect-checks', type=checks_pairs, action=Once, metavar='host=pending,stop=none',
+                            help='values under checks in the answer')
+        checks.add_argument('--expect-seconds', type=span, action=Once, metavar='LOW-HIGH',
+                            help='how many seconds the answer took, such as 2.5-5.5')
+        checks.add_argument('--expect-body', action='append', type=some, metavar='TEXT',
+                            help='text the answer\'s body must hold; repeat it')
+        checks.add_argument('--expect-absent', action='append', type=some, metavar='TEXT',
+                            help='text the answer\'s body must not hold, such as started_at; repeat it')
+        checks.add_argument('--expect-header', action='append', type=header_pair, metavar='"Name: value"',
+                            help='a header the answer must carry with this value; repeat it')
+        checks.add_argument('--expect-calls', type=call_counts, action=Once, metavar='SendCommand=1,CreateTags=0',
+                            help='how often the controller called AWS operations for this request, '
+                                 'or none: no AWS call at all')
+        checks.add_argument('--expect-call', action='append', type=call_condition,
+                            metavar='SendCommand:DocumentName=foundry-stop,TimeoutSeconds=60',
+                            help='an AWS call the controller made for this request, with these parameters; repeat it')
+        checks.add_argument('--expect-log', action='append', type=log_condition, metavar='stop:outcome=sent',
+                            help='a log line the controller wrote for this request, with this msg and '
+                                 'these fields; repeat it')
+        sub.set_defaults(handler=handler)
+
+    expect = commands.add_parser('expect', parents=[labelled],
+                                 help='check the end state; exit 1 when any part of it is not there')
+    expect.add_argument('--via', choices=['listener', 'lambda'], default='listener',
+                        help='which controller reads GET /server for --state, --checks, --status and --code')
+    expect.add_argument('--state', type=some, action=Once, help='the state GET /server reports')
+    expect.add_argument('--checks', type=checks_pairs, action=Once, metavar='host=running,stop=none',
+                        help='values under checks')
+    expect.add_argument('--status', type=int, action=Once, help='the HTTP status of GET /server')
+    expect.add_argument('--code', type=some, action=Once, help='the code of an error answer, such as no_server')
+    expect.add_argument('--calls', type=call_counts, action=Once, metavar='StartInstances=1,SendCommand=0',
+                        help='how often the controllers called AWS operations since the last world reset, or '
+                             'none: no AWS call at all. The reads doctor and expect make themselves do not count')
+    expect.add_argument('--world', type=pairs, action=Once, metavar='host=pending,stop-command=InProgress',
+                        help='what the stand-in holds: host, agent, join-page, stop-command (a status or none)')
+    expect.add_argument('--tagged', type=parts, action=Once, metavar='foundry:stop-command,foundry:stop-requested',
+                        help='tags the stand-in host must carry')
+    expect.add_argument('--log', action='append', type=log_condition, metavar='stop:outcome=sent,caller=local',
+                        help='a controller log line since the last world reset with this msg and these fields. '
+                             'The lines that doctor\'s and expect\'s own reads leave do not count')
+    expect.add_argument('--never-logged', action='append', type=some, metavar='TEXT',
+                        help='text the controllers must not have logged since the last world reset')
+    expect.set_defaults(handler=command_expect)
+
+    cli = commands.add_parser('cli', parents=[labelled],
+                              help='run a shell command from the repository root and record it')
+    cli.add_argument('command', help="one shell command, in single quotes; $VF_SCRATCH, $VF_EVIDENCE, $VF_URL, "
+                                     "$VF_CONTROLLER, $VF_REPO and $VF_RUN are set for it")
+    cli.add_argument('--expect-exit', type=int, action=Once, metavar='STATUS')
+    cli.add_argument('--expect-stdout', action='append', type=some, metavar='TEXT')
+    cli.add_argument('--expect-stderr', action='append', type=some, metavar='TEXT')
+    cli.add_argument('--timeout', type=int, default=120, help='seconds before the command is stopped (default 120)')
+    cli.set_defaults(handler=command_cli)
+
+    fixture = commands.add_parser('fixture', parents=[shared], help='make inputs for the host tooling')
+    fixture.add_argument('name', choices=sorted(FIXTURES))
+    fixture.add_argument('--fresh', action='store_true', help='remove the fixture first if it exists')
+    fixture.set_defaults(handler=command_fixture)
+
+    tree = commands.add_parser('tree', parents=[labelled], help='record the files, modes and digests in a directory',
+                               description='Record the files, modes and digests in a directory. With any --expect '
+                                           'option the step gets a verdict and exits 1 unless every one holds.')
+    tree.add_argument('directory', help="a path; write $VF_SCRATCH in single quotes for the run's scratch folder")
+    tree.add_argument('--expect', action=OncePerFile, type=file_with_mode, metavar='etc/foundry/host.json=0600',
+                      help='a file that must be there with this mode; repeat it')
+    tree.add_argument('--expect-files-mode', type=file_mode, action=Once, metavar='0644',
+                      help='the mode of every file that no --expect names')
+    tree.add_argument('--expect-dirs-mode', type=file_mode, action=Once, metavar='0700',
+                      help='the mode of every directory, the one that is listed included')
+    tree.add_argument('--expect-link', action='append', type=link_to, metavar='LINK=TARGET',
+                      help='a symbolic link and what it points to; repeat it')
+    tree.add_argument('--expect-dir', action='append', type=some, metavar='PATH',
+                      help='a directory that must be there; repeat it')
+    tree.add_argument('--expect-files', type=int, action=Once, metavar='COUNT', help='how many files there must be')
+    tree.set_defaults(handler=command_tree)
+
+    commands.add_parser('evidence', parents=[shared], help='write summary.md and copy the logs into the evidence') \
+        .set_defaults(handler=command_evidence)
+    cleanup = commands.add_parser('cleanup', parents=[shared],
+                                  help='stop the run and remove its scratch folder; the evidence stays')
+    cleanup.add_argument('--stale', action='store_true',
+                         help='instead of one run, clear away every stale run of this checkout: one that stopped '
+                              'without a cleanup. A run that is still running is left alone')
+    # What the stand-ins pass when a run reaches its time limit: the run is then marked expired.
+    cleanup.add_argument('--time-limit', action='store_true', help=argparse.SUPPRESS)
+    cleanup.set_defaults(handler=command_cleanup)
+    commands.add_parser('runs', help='list this checkout\'s runs').set_defaults(handler=command_runs)
+    return top
+
+
+def main():
+    arguments = parser().parse_args()
+    try:
+        return arguments.handler(arguments)
+    except Failure as failure:
+        print('control-foundry: %s' % failure, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

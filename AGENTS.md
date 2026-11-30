@@ -38,3 +38,7 @@ Use the default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-
 ### Domain docs
 
 Use a single-context layout with root `CONTEXT.md` and `docs/adr/`, created when needed. See `docs/agents/domain.md`.
+
+### Verification
+
+Use the `verify-foundry` skill to prove a change to the controller or the host tooling in the running program, not only in tests. It runs the controller against stand-ins for AWS on this computer, drives it as The Lobby and an operator do, and keeps the evidence in `.verify/`. It needs no AWS credentials. See `.agents/skills/verify-foundry/SKILL.md`.
