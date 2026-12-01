@@ -148,14 +148,8 @@ fi
 
 # --- Foundry's side, which this script never writes (it is on the data volume) ---
 if [ -f "$options_json" ] && [ ! -L "$options_json" ]; then
-  if ! python3 -c '
-import json, os, sys
-with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)) as f:
-    o = json.load(f)
-ok = o.get("proxyPort") == 443 and o.get("proxySSL") is True and o.get("sslCert") is None and o.get("sslKey") is None
-sys.exit(0 if ok else 1)
-' "$options_json"; then
-    echo "foundry-proxy-setup: $options_json still has Foundry serving TLS itself. Set proxyPort to 443, proxySSL to true and sslCert and sslKey to null, then restart foundry.service (docs/operations.md)." >&2
+  if ! python3 /usr/local/sbin/foundry-proxy-options check "$options_json"; then
+    echo "foundry-proxy-setup: could not confirm the reverse proxy settings in $options_json. Check the file before running Host control's proxy action (docs/operations.md)." >&2
   fi
 fi
 

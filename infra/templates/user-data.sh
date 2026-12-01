@@ -94,6 +94,10 @@ chmod 0644 /etc/systemd/system/foundry.service
 # is no certificate, so it serves port 80 only (certbot's challenge and the
 # redirect); after the certificate is issued it is run again by hand and adds
 # port 443 (infra/README.md).
+cat >/usr/local/sbin/foundry-proxy-options <<'PROXY_OPTIONS'
+${chomp(proxy_options)}
+PROXY_OPTIONS
+chmod 0755 /usr/local/sbin/foundry-proxy-options
 cat >/usr/local/sbin/foundry-proxy-setup <<'PROXY'
 ${chomp(proxy_setup)}
 PROXY

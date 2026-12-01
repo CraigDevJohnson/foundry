@@ -10,11 +10,12 @@
 locals {
   host_control_role_name = "foundry-host-control-ci"
 
-  # The proxy document installs this commit's two proxy scripts on the host
+  # The proxy document installs this commit's proxy scripts on the host
   # and runs the setup (ADR 0008).
   proxy_apply_script = templatefile("${path.module}/templates/foundry-proxy-apply.sh.tftpl", {
-    proxy_setup = file("${path.module}/templates/foundry-proxy-setup.sh")
-    cert_deploy = file("${path.module}/templates/foundry-cert-deploy.sh")
+    proxy_options = file("${path.module}/templates/foundry-proxy-options.py")
+    proxy_setup   = file("${path.module}/templates/foundry-proxy-setup.sh")
+    cert_deploy   = file("${path.module}/templates/foundry-cert-deploy.sh")
   })
 }
 
@@ -78,12 +79,13 @@ resource "aws_ssm_document" "proxy_setup" {
       # ends at that line.
       condition = alltrue([
         for script, terminator in {
-          "templates/foundry-proxy-setup.sh" = "FOUNDRY_PROXY_SETUP"
-          "templates/foundry-cert-deploy.sh" = "FOUNDRY_CERT_DEPLOY"
+          "templates/foundry-proxy-options.py" = "FOUNDRY_PROXY_OPTIONS"
+          "templates/foundry-proxy-setup.sh"   = "FOUNDRY_PROXY_SETUP"
+          "templates/foundry-cert-deploy.sh"   = "FOUNDRY_CERT_DEPLOY"
         } :
         endswith(file("${path.module}/${script}"), "\n") && !can(regex("(?m)^${terminator}$", file("${path.module}/${script}")))
       ])
-      error_message = "templates/foundry-proxy-setup.sh and templates/foundry-cert-deploy.sh must end with a newline and never contain the line FOUNDRY_PROXY_SETUP or FOUNDRY_CERT_DEPLOY: templates/foundry-proxy-apply.sh.tftpl ends its heredocs there."
+      error_message = "Each script embedded in templates/foundry-proxy-apply.sh.tftpl must end with a newline and must not contain its own heredoc terminator (FOUNDRY_PROXY_OPTIONS, FOUNDRY_PROXY_SETUP or FOUNDRY_CERT_DEPLOY) on a line by itself."
     }
   }
 }
