@@ -216,6 +216,8 @@ run "host_instance_settings" {
       # The reverse proxy (ADR 0008): the setup script is installed and run at
       # first boot, proxies to Foundry's port, and the deploy hook reloads
       # nginx instead of restarting Foundry.
+      strcontains(split("\n/usr/local/sbin/foundry-proxy-setup\n", aws_instance.host.user_data)[0], "cat >/usr/local/sbin/foundry-proxy-options <<'PROXY_OPTIONS'\n${file("templates/foundry-proxy-options.py")}PROXY_OPTIONS\n"),
+      strcontains(aws_instance.host.user_data, "python3 /usr/local/sbin/foundry-proxy-options check \"$options_json\""),
       strcontains(aws_instance.host.user_data, "cat >/usr/local/sbin/foundry-proxy-setup <<'PROXY'\n${file("templates/foundry-proxy-setup.sh")}PROXY\n"),
       strcontains(aws_instance.host.user_data, "\n/usr/local/sbin/foundry-proxy-setup\n"),
       strcontains(aws_instance.host.user_data, "proxy_pass http://127.0.0.1:30000;"),
@@ -225,7 +227,7 @@ run "host_instance_settings" {
       strcontains(aws_instance.host.user_data, "cat >/usr/local/sbin/foundry-cert-deploy <<'HOOK'\n${file("templates/foundry-cert-deploy.sh")}HOOK\n"),
       strcontains(aws_instance.host.user_data, "systemctl reload nginx"),
     ])
-    error_message = "User data must install Node.js 24, certbot and nginx, the fstab entry for the data volume ID, the unit with Restart=on-failure, the timer override that catches up a missed run at boot, the proxy setup script (run at first boot, proxying 443 to Foundry's 30000 with WebSocket upgrades and certbot's webroot) and the deploy hook that reloads nginx."
+    error_message = "User data must install Node.js 24, certbot and nginx, the fstab entry for the data volume ID, the unit with Restart=on-failure, the timer override that catches up a missed run at boot, the proxy options helper before the proxy setup script (run at first boot, proxying 443 to Foundry's 30000 with WebSocket upgrades and certbot's webroot) and the deploy hook that reloads nginx."
   }
 
   assert {
@@ -366,24 +368,29 @@ run "host_control_role_is_least_privilege" {
     error_message = "foundry-shutdown and foundry-proxy-setup must be Command documents with no parameters."
   }
 
-  # The proxy document (ADR 0008) carries this commit's two proxy scripts and
+  # The proxy document (ADR 0008) carries this commit's proxy scripts and
   # runs the setup, then points Foundry at the proxy and checks /join on the
   # host; it restarts Foundry only when its options change.
   assert {
     condition = (
       jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.runCommand == [
         templatefile("templates/foundry-proxy-apply.sh.tftpl", {
-          proxy_setup = file("templates/foundry-proxy-setup.sh")
-          cert_deploy = file("templates/foundry-cert-deploy.sh")
+          proxy_options = file("templates/foundry-proxy-options.py")
+          proxy_setup   = file("templates/foundry-proxy-setup.sh")
+          cert_deploy   = file("templates/foundry-cert-deploy.sh")
         })
       ] &&
       jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.timeoutSeconds == "900" &&
+      strcontains(
+        split("\n/usr/local/sbin/foundry-proxy-setup\n", jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.runCommand[0])[0],
+        "install_script /usr/local/sbin/foundry-proxy-options <<'FOUNDRY_PROXY_OPTIONS'\n${file("templates/foundry-proxy-options.py")}FOUNDRY_PROXY_OPTIONS\n"
+      ) &&
       alltrue([
         for wanted in [
           "install_script /usr/local/sbin/foundry-proxy-setup <<'FOUNDRY_PROXY_SETUP'\n${file("templates/foundry-proxy-setup.sh")}FOUNDRY_PROXY_SETUP\n",
           "install_script /usr/local/sbin/foundry-cert-deploy <<'FOUNDRY_CERT_DEPLOY'\n${file("templates/foundry-cert-deploy.sh")}FOUNDRY_CERT_DEPLOY\n",
           "\n/usr/local/sbin/foundry-proxy-setup\n",
-          "wanted = {'proxyPort': 443, 'proxySSL': True, 'sslCert': None, 'sslKey': None}",
+          "changed=$(python3 /usr/local/sbin/foundry-proxy-options repair \"$options\")",
           "if [ \"$changed\" = changed ]; then\n  echo \"== foundry.service restart\"\n  systemctl restart foundry.service\nfi\n",
           "certbot renew --dry-run\n",
           "--resolve \"$hostname:443:127.0.0.1\" \"https://$hostname/join\"",
@@ -391,7 +398,7 @@ run "host_control_role_is_least_privilege" {
         strcontains(jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.runCommand[0], wanted)
       ])
     )
-    error_message = "foundry-proxy-setup must install both proxy scripts from this commit, run the setup, set Foundry's proxy options (restarting it only on a change), test the renewal and check /join through nginx on the host, within 900 seconds."
+    error_message = "foundry-proxy-setup must install the proxy scripts from this commit, including the options helper before setup, run the setup, set Foundry's proxy options (restarting it only on a change), test the renewal and check /join through nginx on the host, within 900 seconds."
   }
 }
 

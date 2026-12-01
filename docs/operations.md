@@ -231,9 +231,11 @@ tick **nobody playing**. A stopped host is started for it and stopped again
 after.
 
 Foundry's side is in `/foundry/foundrydata/Config/options.json` on the data
-volume: `proxyPort` 443, `proxySSL` true, and `sslCert` and `sslKey` null, so
-Foundry serves plain HTTP on 30000 and writes its invitation links without a
-port. A rebuild restores that file with the rest of the data volume.
+volume. Set `proxyPort` to 443 and `proxySSL` to the JSON boolean `true`.
+Each of `sslCert` and `sslKey` may be absent or null. Foundry then serves
+plain HTTP on 30000 and writes its invitation links without a port. Host
+control writes both certificate fields as null when it repairs a proxy
+setting. A rebuild restores that file with the rest of the data volume.
 
 Check it from anywhere. The first prints `200`, the second `301` with
 `location: https://foundry.craigdevjohnson.com/`, and the third must fail to
@@ -286,13 +288,14 @@ answers 101. The browser check in step 3 is still Craig's.
 
 If the workflow can't be used, the same thing by hand, in a Session Manager
 shell as root while nobody is playing (an agent runs it only as a change
-Craig has approved): install `infra/templates/foundry-proxy-setup.sh` and
-`foundry-cert-deploy.sh` from `main` as `/usr/local/sbin/foundry-proxy-setup`
-and `/usr/local/sbin/foundry-cert-deploy` (mode 0755), run
-`foundry-proxy-setup`, set `proxyPort` to 443, `proxySSL` to true and
-`sslCert` and `sslKey` to null in `/foundry/foundrydata/Config/options.json`,
-delete `Config/foundry.pem` and `foundry.key`, `systemctl restart
-foundry.service`, then `certbot renew --dry-run`.
+Craig has approved): install `foundry-proxy-options.py`, `foundry-proxy-setup.sh`
+and `foundry-cert-deploy.sh` from `main`'s `infra/templates/` in
+`/usr/local/sbin/`, each at mode 0755 with the filename extension removed.
+Run `foundry-proxy-setup`, then
+`foundry-proxy-options repair /foundry/foundrydata/Config/options.json`.
+After a successful repair command, delete `Config/foundry.pem` and
+`Config/foundry.key`. Restart `foundry.service` only if the command
+printed `changed`, then run `certbot renew --dry-run`.
 
 ## Snapshot before an upgrade
 

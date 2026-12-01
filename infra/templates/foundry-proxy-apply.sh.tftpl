@@ -3,7 +3,7 @@
 # action sends (ADR 0008). User data runs only at first boot, so this is how
 # the reverse proxy reaches a host built before it, and how a later change to
 # the proxy scripts reaches a built host: it installs this commit's
-# foundry-proxy-setup and foundry-cert-deploy, runs the setup, points
+# proxy options helper, setup script and certbot hook, runs the setup, points
 # Foundry's options.json at the proxy, restarts Foundry only if that changed,
 # tests the renewal, and checks /join through nginx on the host.
 #
@@ -29,6 +29,9 @@ install_script() {
   mv -f "$tmp" "$dest"
 }
 
+install_script /usr/local/sbin/foundry-proxy-options <<'FOUNDRY_PROXY_OPTIONS'
+${proxy_options}FOUNDRY_PROXY_OPTIONS
+
 install_script /usr/local/sbin/foundry-proxy-setup <<'FOUNDRY_PROXY_SETUP'
 ${proxy_setup}FOUNDRY_PROXY_SETUP
 
@@ -47,37 +50,7 @@ if [ ! -f "$options" ]; then
   echo "$options is missing: is /foundry mounted and restored?" >&2
   exit 1
 fi
-# This runs as root in a directory the foundry user owns, so it never follows
-# a link there: the file must be a regular file, and the replacement is made
-# with mkstemp (O_EXCL, no link following) and set up through its descriptor.
-changed=$(python3 - "$options" <<'PY'
-import json, os, stat as st, sys, tempfile
-path = sys.argv[1]
-info = os.lstat(path)
-if not st.S_ISREG(info.st_mode):
-    sys.exit(f'{path} is not a regular file; refusing to touch it')
-fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-with os.fdopen(fd) as f:
-    options = json.load(f)
-wanted = {'proxyPort': 443, 'proxySSL': True, 'sslCert': None, 'sslKey': None}
-if all(options.get(k) == v for k, v in wanted.items()):
-    print('unchanged')
-    sys.exit(0)
-options.update(wanted)
-fd, tmp = tempfile.mkstemp(prefix='options.json.', dir=os.path.dirname(path))
-try:
-    with os.fdopen(fd, 'w') as f:
-        json.dump(options, f, indent=2)
-        f.write('\n')
-        os.fchown(f.fileno(), info.st_uid, info.st_gid)
-        os.fchmod(f.fileno(), st.S_IMODE(info.st_mode))
-    os.replace(tmp, path)
-except BaseException:
-    os.unlink(tmp)
-    raise
-print('changed')
-PY
-)
+changed=$(python3 /usr/local/sbin/foundry-proxy-options repair "$options")
 echo "$changed"
 # Foundry no longer reads the copies the old deploy hook made.
 rm -f "$config_dir/foundry.pem" "$config_dir/foundry.key"

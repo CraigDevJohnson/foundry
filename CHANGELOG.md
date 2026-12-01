@@ -4,6 +4,12 @@ The notable changes to foundry, newest first. The repository has no tagged
 releases, so changes are grouped by the month they merged to `main`, and each
 entry names its pull request. Routine Dependabot updates are left out.
 
+## Unreleased
+
+- Host control now repairs a numeric `proxySSL` setting to the JSON boolean
+  `true` and restarts Foundry once. Omitted certificate fields alone leave
+  the file and the running game untouched.
+
 ## November 2026
 
 ### Added
