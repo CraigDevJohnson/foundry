@@ -64,6 +64,7 @@ the AWS profile in the environment:
 AWS_PROFILE=workloads-readonly task host:status   # instance state and whether Foundry answers
 AWS_PROFILE=workloads-admin task host:start       # start, then wait up to 5 minutes for Foundry
 AWS_PROFILE=workloads-admin task host:stop        # shut Foundry down, then stop the instance
+AWS_PROFILE=workloads-admin task host:snapshot    # snapshot both volumes of the stopped host before an upgrade
 ```
 
 `host:stop` first runs `/foundry/stop_foundry.sh` through Run Command, using
@@ -299,19 +300,38 @@ printed `changed`, then run `certbot renew --dry-run`.
 
 ## Snapshot before an upgrade
 
-DLM snapshots both volumes daily and weekly. Before upgrading Foundry or the
-host, also take a manual snapshot of both volumes:
+Take a manual backup of both volumes before a Foundry or host upgrade.
+When nobody is playing, [end the session](#start-and-stop) and wait for
+the host to stop. An agent needs Craig's approval for this backup.
 
 ```sh
-aws ec2 create-snapshots --profile workloads-admin \
-  --instance-specification InstanceId=i-05dfb9abbc1caac32,ExcludeBootVolume=false \
-  --copy-tags-from-source volume --description "foundry pre-upgrade"
+AWS_PROFILE=workloads-admin task host:snapshot
 ```
 
-For a clean copy, first run `sudo systemctl stop foundry.service && sync` on
-the host, and start Foundry again once the command returns: a snapshot holds
-the data as of the call. DLM doesn't expire manual snapshots, so delete them
-once the upgrade is verified:
+The task finds the current host by its tags. It refuses a running host
+or an unexpected layout. It checks the root volume and the data volume
+at `/dev/sdf` against [the host configuration](../infra/host.tf).
+
+Before asking EC2 for a snapshot pair, the task prints a read-only
+command. Save it. Each snapshot copies the source volume's tags and
+carries the description `foundry pre-upgrade`. The two snapshots share
+a unique `foundry-request` tag. The task sends the request once and
+reports success only after both snapshots have completed.
+
+If you lose the reply or interrupt the wait, run the printed command
+with the read-only profile. It works after a rebuild, too. Substitute
+the original volume IDs and request ID.
+
+```sh
+AWS_PROFILE=workloads-readonly task host:snapshot:inspect -- --root ROOT_VOLUME --data DATA_VOLUME --request REQUEST_ID
+```
+
+If a snapshot is missing or pending, check again. A missing result
+does not prove the request failed. Confirm both snapshots are ready
+before upgrading. Never use a failed or partial pair for recovery.
+
+DLM leaves manual backups in place. After verifying the upgrade,
+identify the two snapshot IDs before you release them separately.
 
 ```sh
 aws ec2 describe-snapshots --profile workloads-readonly --owner-ids self \
