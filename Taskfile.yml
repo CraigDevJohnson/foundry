@@ -177,6 +177,34 @@ tasks:
       - aws ec2 wait instance-stopped --region {{.AWS_REGION}} --instance-ids {{.INSTANCE_ID}}
       - echo 'Host {{.INSTANCE_ID}} is stopped'
 
+  host:snapshot:
+    desc: Back up both volumes of the stopped host before an upgrade
+    summary: |
+      End the session first. This task checks the host and both attached
+      volumes, then asks EC2 for one pair of snapshots. It prints a read-only
+      recheck command before the request and waits for both to complete.
+
+      Creating snapshots changes AWS. An agent needs Craig's approval for
+      this backup. See docs/operations.md#snapshot-before-an-upgrade.
+    vars:
+      INSTANCE_ID:
+        sh: '{{.FIND_HOST}}'
+    preconditions: *one-host
+    cmds:
+      - python3 scripts/host-snapshot.py --region {{.AWS_REGION}} create --instance-id {{.INSTANCE_ID}}
+
+  host:snapshot:inspect:
+    desc: Check a pre-upgrade backup by request ID without changing AWS
+    summary: |
+      Run the command printed by host:snapshot, even after a host rebuild.
+
+        task host:snapshot:inspect -- --root VOL --data VOL --request ID
+
+      The workloads-readonly profile is enough. Recheck an interrupted
+      request before taking another backup.
+    cmds:
+      - python3 scripts/host-snapshot.py --region {{.AWS_REGION}} inspect {{.CLI_ARGS}}
+
   host:proxy:
     desc: Set up the reverse proxy on the host with the foundry-proxy-setup document, then check https://foundry.craigdevjohnson.com
     summary: |

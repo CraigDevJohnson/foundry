@@ -226,20 +226,18 @@ also updates both. While that apply runs, the page reports no server.
 
 ## Manual snapshot before upgrades
 
-The daily and weekly snapshots cover both volumes. Before a Foundry or host
-upgrade, also take a manual snapshot of both volumes and keep it until the
-upgrade is verified:
+Before an upgrade, end the session and wait for the host to stop.
+An agent needs Craig's approval to take the manual backup.
 
 ```sh
-aws ec2 create-snapshots --profile workloads-admin \
-  --instance-specification InstanceId=i-05dfb9abbc1caac32,ExcludeBootVolume=false \
-  --copy-tags-from-source volume --description "foundry pre-upgrade"
+AWS_PROFILE=workloads-admin task host:snapshot
 ```
 
-This changes AWS, so an agent runs it only as an approved change. After a
-rebuild, `tofu -chdir=infra output -raw host_instance_id` prints the new
-instance ID. [Operations](../docs/operations.md#snapshot-before-an-upgrade)
-covers stopping Foundry first and deleting the snapshot afterwards.
+The task checks both volumes on the current host and prints a
+`task host:snapshot:inspect` command. Save it so you can check the
+same request after an interruption. Keep both snapshots until you
+verify the upgrade. See [Operations](../docs/operations.md#snapshot-before-an-upgrade)
+for inspection and cleanup.
 
 ## Rebuilding the host
 

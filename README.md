@@ -36,8 +36,8 @@ interview on 2026-09-08; the ADRs below record where the backend changed since.
 - Keep the game available during play; continuous availability outside play is
   not required.
 - Schedule disruptive maintenance outside play.
-- Take a manual snapshot of both volumes before upgrades. Upgrade automation
-  itself has not been selected for the first release.
+- Take a manual snapshot of both volumes before upgrades (`task host:snapshot`).
+  Upgrade automation itself has not been selected for the first release.
 - Protect completed sessions with the scheduled snapshots: a finished session
   is in the next daily snapshot, up to about 24 hours later. Loss of progress
   since the last snapshot is acceptable if storage fails; recover with the
@@ -87,8 +87,8 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
 - [Domain glossary](CONTEXT.md) defines the project's terms.
 - [Operations](docs/operations.md) covers running the workloads host: start
   and stop (`task host:start`, `task host:stop` and the Host control workflow), DNS,
-  certificate renewal, the reverse proxy, snapshots, restores, the license
-  and the move record.
+  certificate renewal, the reverse proxy, snapshots (`task host:snapshot`),
+  restores, the license and the move record.
 - [Hosting baseline](docs/hosting-baseline.md) is historical: the old
   management-account host and related management tools as found in discovery.
 - [Host lifecycle contract](docs/host-contract.md) defines the pinned inputs,

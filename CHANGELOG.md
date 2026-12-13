@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- `task host:snapshot` backs up both volumes of the stopped host before
+  an upgrade. Use the printed `task host:snapshot:inspect` command to
+  check the same request after an interruption (refs #63).
 - Host control now repairs a numeric `proxySSL` setting to the JSON boolean
   `true` and restarts Foundry once. Omitted certificate fields alone leave
   the file and the running game untouched.
