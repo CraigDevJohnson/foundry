@@ -109,6 +109,16 @@ tasks:
           fi
         silent: true
 
+  host:diagnose:
+    desc: Check Foundry host health and preserve its original power state
+    summary: |
+      Print the fixed public report from foundry-diagnose. A running host
+      stays on. If this task starts the host, it uses host:stop afterwards.
+      Wait for the task to finish before joining a newly started host.
+    cmds:
+      - cmd: python3 -m scripts.host_diagnose --region {{.AWS_REGION}} --task "{{.TASK_EXE}}"
+        silent: true
+
   host:start:
     desc: Start the host and wait until Foundry answers
     vars: *host-vars

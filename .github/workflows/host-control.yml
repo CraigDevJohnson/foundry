@@ -16,7 +16,7 @@ on:
       action:
         description: What to do with the host
         type: choice
-        options: [status, start, stop, proxy]
+        options: [status, diagnose, start, stop, proxy]
         default: status
       nobody_playing:
         description: For stop and proxy, confirm that nobody is playing or preparing

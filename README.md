@@ -87,8 +87,8 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
 ## Project documentation
 
 - [Domain glossary](CONTEXT.md) defines the project's terms.
-- [Operations](docs/operations.md) covers running the workloads host: start
-  and stop (`task host:start`, `task host:stop` and the Host control workflow), DNS,
+- [Operations](docs/operations.md) covers starting, stopping and
+  [diagnosing the host](docs/operations.md#diagnose-the-host), DNS,
   certificate renewal, the reverse proxy, snapshots (`task host:snapshot`),
   restores, the license and the move record.
 - [Hosting baseline](docs/hosting-baseline.md) is historical: the old

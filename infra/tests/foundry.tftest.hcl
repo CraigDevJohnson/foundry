@@ -45,12 +45,6 @@ mock_provider "aws" {
     }
   }
 
-  mock_resource "aws_ssm_document" {
-    defaults = {
-      arn = "arn:aws:ssm:us-west-2:793680745829:document/foundry-shutdown"
-    }
-  }
-
   mock_resource "aws_instance" {
     defaults = {
       id  = "i-0123456789abcdef0"
@@ -411,6 +405,21 @@ run "operational_alarms" {
 run "host_control_role_is_least_privilege" {
   command = plan
 
+  override_resource {
+    target = aws_ssm_document.shutdown
+    values = { arn = "arn:aws:ssm:us-west-2:793680745829:document/foundry-shutdown" }
+  }
+
+  override_resource {
+    target = aws_ssm_document.proxy_setup
+    values = { arn = "arn:aws:ssm:us-west-2:793680745829:document/foundry-proxy-setup" }
+  }
+
+  override_resource {
+    target = aws_ssm_document.diagnose
+    values = { arn = "arn:aws:ssm:us-west-2:793680745829:document/foundry-diagnose" }
+  }
+
   assert {
     condition = (
       aws_iam_role_policy.host_control.role == "foundry-host-control-ci" &&
@@ -430,22 +439,24 @@ run "host_control_role_is_least_privilege" {
   }
 
   assert {
-    condition = alltrue([
-      for r in flatten([for s in data.aws_iam_policy_document.host_control.statement : tolist(s.resources) if contains(tolist(s.actions), "ssm:SendCommand")]) :
-      !strcontains(r, ":document/") || contains([
-        "arn:aws:ssm:us-west-2:793680745829:document/foundry-shutdown",
-        "arn:aws:ssm:us-west-2:793680745829:document/foundry-proxy-setup",
-      ], r)
+    condition = toset(flatten([
+      for s in data.aws_iam_policy_document.host_control.statement :
+      tolist(s.resources) if contains(tolist(s.actions), "ssm:SendCommand")
+      ])) == toset([
+      aws_instance.host.arn,
+      "arn:aws:ssm:us-west-2:793680745829:document/foundry-shutdown",
+      "arn:aws:ssm:us-west-2:793680745829:document/foundry-proxy-setup",
+      "arn:aws:ssm:us-west-2:793680745829:document/foundry-diagnose",
     ])
-    error_message = "SendCommand may use only the foundry-shutdown and foundry-proxy-setup documents, never AWS-RunShellScript."
+    error_message = "Host control may send only shutdown, proxy setup and diagnose to the Foundry instance."
   }
 
   assert {
     condition = alltrue([
-      for d in [aws_ssm_document.shutdown, aws_ssm_document.proxy_setup] :
+      for d in [aws_ssm_document.shutdown, aws_ssm_document.proxy_setup, aws_ssm_document.diagnose] :
       d.document_type == "Command" && !strcontains(d.content, "\"parameters\"")
     ])
-    error_message = "foundry-shutdown and foundry-proxy-setup must be Command documents with no parameters."
+    error_message = "All Host control documents must be Command documents with no parameters."
   }
 
   # The proxy document (ADR 0008) carries this commit's proxy scripts and
@@ -479,6 +490,32 @@ run "host_control_role_is_least_privilege" {
       ])
     )
     error_message = "foundry-proxy-setup must install the proxy scripts from this commit, including the options helper before setup, run the setup, set Foundry's proxy options (restarting it only on a change), test the renewal and check /join through nginx on the host, within 900 seconds."
+  }
+}
+
+run "diagnose_only_reads_host_facts" {
+  command = plan
+
+  assert {
+    condition = (
+      aws_ssm_document.diagnose.name == "foundry-diagnose" &&
+      length(jsondecode(aws_ssm_document.diagnose.content).mainSteps) == 1 &&
+      jsondecode(aws_ssm_document.diagnose.content).mainSteps[0].action == "aws:runShellScript" &&
+      jsondecode(aws_ssm_document.diagnose.content).mainSteps[0].inputs.timeoutSeconds == "45" &&
+      jsondecode(aws_ssm_document.diagnose.content).mainSteps[0].inputs.runCommand == [
+        "#!/bin/bash\nexec /usr/bin/python3 -I -B - <<'FOUNDRY_DIAGNOSE'\n${chomp(file("templates/foundry_diagnose.py"))}\nFOUNDRY_DIAGNOSE\n"
+      ] &&
+      !contains(split("\n", file("templates/foundry_diagnose.py")), "FOUNDRY_DIAGNOSE")
+    )
+    error_message = "Diagnose must run only the shipped collector, with a bounded timeout and an intact quoted heredoc."
+  }
+
+  assert {
+    condition = !can(regex(
+      "(?i)\\b(start|stop|restart|rm|install|upgrade)\\b",
+      jsondecode(aws_ssm_document.diagnose.content).mainSteps[0].inputs.runCommand[0]
+    ))
+    error_message = "Diagnose cannot change service state, remove files, or install or upgrade packages."
   }
 }
 

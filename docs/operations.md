@@ -4,15 +4,17 @@ How to run the Foundry host in the workloads account, where it moved on
 2026-09-29. The OpenTofu root that builds it, and how to rebuild it, is in
 [infra](../infra/README.md).
 
-Reads use the `workloads-readonly` profile. Anything that changes AWS or runs
-on the host (Run Command, Session Manager) uses `workloads-admin`, and an agent
-runs it only as a change Craig has approved. The commands assume the profile's
-Region is us-west-2; otherwise add `--region us-west-2`.
+Reads use the `workloads-readonly` profile. For routine host checks, use
+[Diagnose](#diagnose-the-host) in **Host control**. Craig approved that fixed
+report without a separate admin review. Direct commands that change AWS or
+run on the host (Run Command, Session Manager) still use `workloads-admin`,
+and an agent runs them only with Craig's approval. The commands assume
+us-west-2. For other profile defaults, add `--region us-west-2`.
 
 A cloud thread ([AGENTS.md](../AGENTS.md)) has these profiles and the same
 tools, so the `aws` and `tofu` commands here apply there too, under the same
-approval rule. It has no interactive Session Manager shell. That leaves Run
-Command, which no cloud thread has tried yet (2026-11-17). The browser steps
+approval rule. It has no interactive Session Manager shell. It can use
+Diagnose or, for other checks, an approved Run Command. The browser steps
 (the game checks and the license page) stay Craig's, on any browser.
 
 ## Host
@@ -31,7 +33,8 @@ Command, which no cloud thread has tried yet (2026-11-17). The browser steps
 A rebuild changes the instance and root volume IDs; `tofu -chdir=infra output`
 prints the current ones (`host_instance_id` and `root_volume_id`).
 
-There is no key pair. Open a shell with Session Manager (needs the Session
+There is no key pair. For service state, use [Diagnose](#diagnose-the-host).
+For deeper investigation, open a shell with Session Manager (needs the Session
 Manager plugin), or run commands with Run Command:
 
 ```sh
@@ -100,14 +103,14 @@ stopping. If the host is starting, it waits for boot and then shuts down.
 with the host.
 
 The **Host control** workflow in GitHub Actions runs the same tasks. Start it
-from the Actions tab, pick `status`, `start`, `stop` or `proxy`, and for
+from the Actions tab, pick `status`, `diagnose`, `start`, `stop` or `proxy`, and for
 `stop` and `proxy` tick **nobody playing**. `proxy` runs the
 `foundry-proxy-setup` document ([The reverse proxy](#the-reverse-proxy)). It runs in the `foundry-host` GitHub Environment and
 assumes `foundry-host-control-ci` through the workloads GitHub OIDC provider.
 `infra/bootstrap/roles.tf` makes the role and `infra/ci.tf` sets what it may
-do: only describe instances, start and stop this instance, and run the
-`foundry-shutdown` and `foundry-proxy-setup` documents on it, never
-arbitrary commands. Setup, once the role is applied:
+do. It can describe instances, start and stop this instance, and run only
+`foundry-shutdown`, `foundry-proxy-setup` and `foundry-diagnose` on it.
+Setup, once the role is applied:
 
 1. Create the `foundry-host` environment under the repository's
    Settings > Environments. Set **Deployment branches** to `main` only: the
@@ -117,6 +120,39 @@ arbitrary commands. Setup, once the role is applied:
    2026-10-09).
 2. Add the variable `AWS_HOST_CONTROL_ROLE_ARN` with the value of
    `tofu -chdir=infra/bootstrap output -raw host_control_role_arn`.
+
+## Diagnose the host
+
+Before an upgrade or when Foundry won't answer, open **Actions > Host control >
+Run workflow** on `main`. Choose `diagnose` and read the **Run host task** step.
+For instance state alone, use `status` to avoid starting a stopped host.
+
+- A running host stays on. Diagnose works even if Foundry is down.
+- Starting a stopped host for a check costs about a cent. If Diagnose
+  starts the host, it requests a safe shutdown afterwards, even on report
+  failure. Wait for the run to finish before joining. Some Foundry fields
+  may be unknown during startup.
+- If the run fails or is cancelled, [check the host](#start-and-stop).
+  A lost startup reply or an interrupted shutdown can leave it running.
+- Locally, `AWS_PROFILE=workloads-admin task host:diagnose` runs the same task.
+  The usual approval rule for an admin profile applies.
+
+The log is public. The parameterless `foundry-diagnose` document reports only
+fixed `key=value` fields. An unavailable reading appears as `unknown`. The
+runner checks the complete report before printing it and withholds raw errors.
+
+| Look for | What it tells you |
+|---|---|
+| Foundry and nginx | Service state, restart count and start time in UTC |
+| Certificate renewal | Whether the timer catches up missed runs, last and next run in UTC, deploy hook link and expiry of the certificate on disk |
+| Capacity | Percent used on `/` and `/foundry`, backup size in bytes, total and used memory and swap in KiB, and out-of-memory kills this boot |
+| Runtime | Node major version, Foundry's `active` flag, Foundry version and game system version |
+| Boot time | `boot_to_foundry_seconds` estimates when Foundry came up from host uptime minus Foundry uptime. A later restart can change this estimate. |
+| Maintenance | Whether a newer Amazon Linux release is available, plus SHA-256 hashes of the installed unit, timer override, both proxy scripts and deploy hook |
+
+The report makes no repairs. The first Deploy plan should add the document
+and allow the Host control role to send it. After apply, run `diagnose` once
+and check the public log for personal information.
 
 ## Alerts
 
@@ -235,7 +271,9 @@ systemctl status foundry-cert-boot.service --no-pager
 journalctl -u foundry-cert-boot.service -b -o short-monotonic --no-pager
 ```
 
-Check the timer and its last runs through Session Manager or Run Command.
+Use [Diagnose](#diagnose-the-host) for timer persistence, last and next run,
+the deploy hook and expiry on disk. For the enabled state or journal, use
+Session Manager or Run Command with approval.
 
 ```sh
 systemctl is-enabled certbot-renew.timer                # enabled
@@ -318,10 +356,11 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' http://foundry.craigde
 curl -sS -o /dev/null --max-time 10 https://foundry.craigdevjohnson.com:30000/join
 ```
 
-On the host, `nginx -t` checks the configuration, `systemctl is-active nginx`
-the service, and `journalctl -u nginx -n 20 --no-pager` and
-`/var/log/nginx/error.log` the last errors. Foundry stopped shows as a 502
-from nginx, which the controller reports as not responding.
+Check nginx and Foundry service state with [Diagnose](#diagnose-the-host).
+On the host, `nginx -t` checks the configuration. For recent errors, use
+`journalctl -u nginx -n 20 --no-pager` and `/var/log/nginx/error.log`.
+When Foundry is stopped, nginx returns 502 and the controller reports
+that Foundry is not responding.
 
 ### Moving the host built on 2026-09-29 to the proxy
 
