@@ -75,8 +75,9 @@ func changeServer(observer Observer, change *changer) (http.Handler, *bytes.Buff
 	logs := &bytes.Buffer{}
 	h := &Handler{
 		Status: observer, Change: change, JoinURL: joinURL, SiteSession: siteSession,
-		Log: slog.New(slog.NewJSONHandler(logs, nil)),
-		Now: func() time.Time { return answeredAt },
+		FunctionName: "foundry-prod-controller",
+		Log:          slog.New(slog.NewJSONHandler(logs, nil)),
+		Now:          func() time.Time { return answeredAt },
 	}
 	return h.Router(), logs
 }
@@ -126,12 +127,48 @@ var (
 	readyHost = report("running", "online", "responding", hourAgo)
 )
 
+func checkChangeMetric(t *testing.T, logs *bytes.Buffer, failedAction string) {
+	t.Helper()
+	count := 0
+	for line := range bytes.Lines(logs.Bytes()) {
+		var event map[string]any
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatalf("invalid log line: %v", err)
+		}
+		metadata, ok := event["_aws"]
+		if !ok {
+			continue
+		}
+		count++
+		want := map[string]any{
+			"Timestamp": float64(answeredAt.UnixMilli()),
+			"CloudWatchMetrics": []any{map[string]any{
+				"Namespace":  "Foundry",
+				"Dimensions": []any{[]any{"Action"}, []any{"FunctionName"}},
+				"Metrics":    []any{map[string]any{"Name": "ChangeFailed", "Unit": "Count"}},
+			}},
+		}
+		if !reflect.DeepEqual(metadata, want) || event["ChangeFailed"] != float64(1) ||
+			event["Action"] != failedAction || event["FunctionName"] != "foundry-prod-controller" {
+			t.Errorf("unexpected %s failure metric: %s", failedAction, line)
+		}
+	}
+	wantCount := 0
+	if failedAction != "" {
+		wantCount = 1
+	}
+	if count != wantCount {
+		t.Errorf("got %d embedded metrics, want %d: %s", count, wantCount, logs)
+	}
+}
+
 // A stopped host is started, and the answer says it is starting, with the
 // checks only a running host gets not taken.
 func TestStartStartsAStoppedHost(t *testing.T) {
 	change := &changer{}
 	h, logs := changeServer(fixed(report("stopped", "not_checked", "not_checked", hourAgo)), change)
 	a := decodeStatus(t, post(h, "/server/start", ""), http.StatusAccepted)
+	checkChangeMetric(t, logs, "")
 	want := map[string]string{"host": "pending", "agent": "not_checked", "foundry": "not_checked", "stop": "not_checked"}
 	if a.State != Starting || a.StartedAt != nil || a.CheckedAt != "2026-10-13T18:03:14Z" || !reflect.DeepEqual(a.Checks, want) {
 		t.Fatalf("%+v", a)
@@ -175,6 +212,7 @@ func TestStartAfterAnotherStart(t *testing.T) {
 		change := &changer{startState: current, startErr: control.ErrStartedElsewhere}
 		h, logs := changeServer(fixed(report("stopped", "not_checked", "not_checked", hourAgo)), change)
 		a := decodeStatus(t, post(h, "/server/start", ""), http.StatusOK)
+		checkChangeMetric(t, logs, "")
 		if a.State != Starting || a.Checks["host"] != current || a.StartedAt != nil {
 			t.Fatalf("%s: %+v", current, a)
 		}
@@ -210,8 +248,9 @@ func TestStartLeavesOtherHostsAlone(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			change := &changer{}
-			h, _ := changeServer(fixed(test.report), change)
+			h, logs := changeServer(fixed(test.report), change)
 			recorder := post(h, "/server/start", "")
+			checkChangeMetric(t, logs, "")
 			if test.code == http.StatusOK {
 				if a := decodeStatus(t, recorder, test.code); a.State != test.answer {
 					t.Fatalf("state %q, want %q", a.State, test.answer)
@@ -232,6 +271,7 @@ func TestStartFailures(t *testing.T) {
 	stopped := fixed(report("stopped", "not_checked", "not_checked", hourAgo))
 	h, logs := changeServer(stopped, &changer{startState: "stopping", startErr: control.ErrNotStopped})
 	checkCode(t, post(h, "/server/start", ""), http.StatusConflict, "stopping")
+	checkChangeMetric(t, logs, "")
 	if !strings.Contains(logs.String(), `"level":"INFO","msg":"start","outcome":"refused_stopping"`) || !strings.Contains(logs.String(), `"now":"stopping"`) {
 		t.Errorf("logs %s", logs)
 	}
@@ -241,12 +281,14 @@ func TestStartFailures(t *testing.T) {
 	looked := fmt.Errorf("%w; looking at the host again: %w", control.ErrNotStopped, errors.New("access denied"))
 	h, logs = changeServer(stopped, &changer{startState: "", startErr: looked})
 	checkCode(t, post(h, "/server/start", ""), http.StatusConflict, "stopping")
+	checkChangeMetric(t, logs, "")
 	if !strings.Contains(logs.String(), `"level":"WARN","msg":"start","outcome":"refused_stopping"`) || !strings.Contains(logs.String(), "access denied") {
 		t.Errorf("logs %s", logs)
 	}
 
 	h, logs = changeServer(stopped, &changer{startErr: errors.New("sensitive provider detail")})
 	checkCode(t, post(h, "/server/start", ""), http.StatusServiceUnavailable, "start_failed")
+	checkChangeMetric(t, logs, "start")
 	if !strings.Contains(logs.String(), `"level":"ERROR","msg":"start","outcome":"failed"`) || !strings.Contains(logs.String(), "sensitive provider detail") {
 		t.Errorf("logs %s", logs)
 	}
@@ -271,6 +313,7 @@ func TestStopNeedsTheConfirmation(t *testing.T) {
 		change := &changer{}
 		h, logs := changeServer(refuse(t), change)
 		checkCode(t, post(h, "/server/stop", body), http.StatusBadRequest, "confirmation_required")
+		checkChangeMetric(t, logs, "")
 		if _, stops := change.counts(); stops != 0 {
 			t.Fatalf("%q: stopped", body)
 		}
@@ -302,6 +345,7 @@ func TestStopStopsARunningHost(t *testing.T) {
 			change := &changer{}
 			h, logs := changeServer(fixed(test.report), change)
 			a := decodeStatus(t, post(h, "/server/stop", confirmation), http.StatusAccepted)
+			checkChangeMetric(t, logs, "")
 			if a.State != Stopping || a.Checks["stop"] != "in_progress" || a.Checks["host"] != "running" || a.CheckedAt != "2026-10-13T18:03:14Z" {
 				t.Fatalf("%+v", a)
 			}
@@ -340,8 +384,9 @@ func TestStopLeavesOtherHostsAlone(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			change := &changer{}
-			h, _ := changeServer(fixed(test.report), change)
+			h, logs := changeServer(fixed(test.report), change)
 			recorder := post(h, "/server/stop", confirmation)
+			checkChangeMetric(t, logs, "")
 			if test.code == http.StatusOK {
 				if a := decodeStatus(t, recorder, test.code); a.State != test.answer {
 					t.Fatalf("state %q, want %q", a.State, test.answer)
@@ -359,12 +404,14 @@ func TestStopLeavesOtherHostsAlone(t *testing.T) {
 // No connected agent to send the stop to is a 409; anything else is reported
 // without its detail.
 func TestStopFailures(t *testing.T) {
-	h, _ := changeServer(fixed(readyHost), &changer{stopErr: control.ErrAgentOffline})
+	h, logs := changeServer(fixed(readyHost), &changer{stopErr: control.ErrAgentOffline})
 	checkCode(t, post(h, "/server/stop", confirmation), http.StatusConflict, "agent_offline")
+	checkChangeMetric(t, logs, "")
 
-	h, logs := changeServer(fixed(readyHost), &changer{stopErr: errors.New("sensitive provider detail")})
+	h, logs = changeServer(fixed(readyHost), &changer{stopErr: errors.New("sensitive provider detail")})
 	recorder := post(h, "/server/stop", confirmation)
 	checkCode(t, recorder, http.StatusServiceUnavailable, "stop_failed")
+	checkChangeMetric(t, logs, "stop")
 	if !strings.Contains(logs.String(), `"level":"ERROR","msg":"stop","outcome":"failed"`) {
 		t.Errorf("logs %s", logs)
 	}
@@ -375,6 +422,7 @@ func TestStopFailures(t *testing.T) {
 func TestAStopNotRecordedIsStillSent(t *testing.T) {
 	h, logs := changeServer(fixed(readyHost), &changer{stopErr: fmt.Errorf("%w: %w", control.ErrStopNotRecorded, errors.New("tagging refused"))})
 	a := decodeStatus(t, post(h, "/server/stop", confirmation), http.StatusAccepted)
+	checkChangeMetric(t, logs, "stop")
 	if a.State != Stopping || a.Checks["stop"] != "in_progress" {
 		t.Fatalf("%+v", a)
 	}

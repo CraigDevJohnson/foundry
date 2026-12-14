@@ -292,6 +292,26 @@ resource "aws_cloudwatch_metric_alarm" "controller_failing" {
   ok_actions    = [local.alerts_topic_arn]
 }
 
+resource "aws_cloudwatch_metric_alarm" "controller_change_failed" {
+  for_each = local.site_environments
+
+  alarm_name          = "${local.controller_names[each.key]}-change-failed"
+  alarm_description   = "The Foundry ${each.key} controller could not start the host, send a stop or record a sent stop. Check the change log before retrying."
+  namespace           = "Foundry"
+  metric_name         = "ChangeFailed"
+  dimensions          = { FunctionName = aws_lambda_function.controller[each.key].function_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+
+  actions_enabled = true
+  alarm_actions   = [local.alerts_topic_arn]
+  ok_actions      = [local.alerts_topic_arn]
+}
+
 # A stop that fails, times out or is cancelled leaves the host running (ADR
 # 0006), so Systems Manager's status event for it notifies the workloads
 # us-west-2 alerts topic, whose policy lets EventBridge publish (aws-setup).

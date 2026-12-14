@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- Foundry [alerts](docs/operations.md#alerts) when too few snapshots
+  complete, the host runs for 12 hours, or a controller fails to start the
+  host, send a stop or record it (refs #69).
 - The host checks whether its certificate needs renewal at boot without
   waiting for the daily timer or delaying Foundry (refs #68).
 - `task host:snapshot` backs up both volumes of the stopped host before

@@ -259,6 +259,16 @@ be read. Every request also writes a `request` line with the method, the route
 pattern (never the path), the status code and the time taken. No line carries
 a header or a body, and only a start or stop line carries the Member.
 
+For a failed start or stop (`failed`) and a sent stop that the controller
+could not record (`sent_not_recorded`), the same line includes one
+[embedded metric](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Specification.html).
+It counts one `ChangeFailed` in the `Foundry` namespace. CloudWatch groups
+the count separately by `Action` (`start` or `stop`) and by `FunctionName`
+from Lambda's `AWS_LAMBDA_FUNCTION_NAME`. The [alarm](operations.md#alerts)
+uses the function count so a failure alerts only its own environment.
+Caller, Member and command ID stay out of the metric dimensions. Successes
+and refusals emit no metric.
+
 ## Configuration
 
 The first three settings are required:

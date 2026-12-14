@@ -5,6 +5,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -80,10 +81,12 @@ type Handler struct {
 	// names in X-Lobby-Member logged as who asked. Empty trusts no caller's
 	// Member.
 	SiteSession string
-	Log         *slog.Logger
+	// FunctionName identifies the Lambda that handled a change. Empty for local HTTP.
+	FunctionName string
+	Log          *slog.Logger
 	// Timeout bounds one observation; zero means ObserveTimeout.
 	Timeout time.Duration
-	// Now is the clock a change's answer is stamped with; nil means time.Now.
+	// Now timestamps change responses and metrics. Nil means time.Now.
 	Now func() time.Time
 }
 
@@ -467,6 +470,20 @@ func (h *Handler) logChange(ctx context.Context, level slog.Level, action, outco
 	attributes := []any{
 		"host", report.Host.State, "host_reason", report.Host.Reason,
 		"stop", report.Stop.State, "stop_reason", report.Stop.Reason,
+	}
+	if outcome == "failed" || outcome == "sent_not_recorded" {
+		// Separate dimension sets let one alarm per function count both actions.
+		attributes = append(attributes,
+			"Action", action, "FunctionName", cmp.Or(h.FunctionName, "local"), "ChangeFailed", 1,
+			"_aws", map[string]any{
+				"Timestamp": h.now().UnixMilli(),
+				"CloudWatchMetrics": []map[string]any{{
+					"Namespace":  "Foundry",
+					"Dimensions": [][]string{{"Action"}, {"FunctionName"}},
+					"Metrics":    []map[string]string{{"Name": "ChangeFailed", "Unit": "Count"}},
+				}},
+			},
+		)
 	}
 	h.logAsked(ctx, level, action, outcome, who, append(attributes, extra...)...)
 }
