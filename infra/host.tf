@@ -262,3 +262,30 @@ resource "aws_cloudwatch_metric_alarm" "host_status_check" {
   alarm_actions = [local.alerts_topic_arn]
   ok_actions    = [local.alerts_topic_arn]
 }
+
+resource "aws_cloudwatch_metric_alarm" "host_running_long" {
+  alarm_name          = "foundry-host-running-long"
+  alarm_description   = "The Foundry host reported 12 full hours of status checks. Check for an active session before stopping it."
+  namespace           = "AWS/EC2"
+  metric_name         = "StatusCheckFailed"
+  dimensions          = { InstanceId = aws_instance.host.id }
+  statistic           = "SampleCount"
+  period              = 3600
+  evaluation_periods  = 12
+  datapoints_to_alarm = 12
+  # EC2 reports once per minute. A single sample could count an hour in which the host stopped.
+  threshold           = 60
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+
+  # Sliding windows can substitute an older sample for a missing hour.
+  evaluation_window {
+    wall_clock_window {
+      timezone = "UTC"
+    }
+  }
+
+  actions_enabled = true
+  alarm_actions   = [local.alerts_topic_arn]
+  ok_actions      = [local.alerts_topic_arn]
+}

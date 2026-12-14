@@ -85,3 +85,28 @@ resource "aws_dlm_lifecycle_policy" "host" {
 
   depends_on = [aws_iam_role_policy_attachment.host_dlm]
 }
+
+resource "aws_cloudwatch_metric_alarm" "snapshots_missing" {
+  alarm_name          = "foundry-snapshots-missing"
+  alarm_description   = "DLM created fewer than two Foundry snapshots during the last UTC day. Check both volumes in docs/operations.md."
+  namespace           = "AWS/EBS"
+  metric_name         = "SnapshotsCreateCompleted"
+  dimensions          = { DLMPolicyId = aws_dlm_lifecycle_policy.host.id }
+  statistic           = "Sum"
+  period              = 86400
+  evaluation_periods  = 1
+  threshold           = 2
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+
+  # A rolling day can miss both runs when today's snapshots finish later than yesterday's.
+  evaluation_window {
+    wall_clock_window {
+      timezone = "UTC"
+    }
+  }
+
+  actions_enabled = true
+  alarm_actions   = [local.alerts_topic_arn]
+  ok_actions      = [local.alerts_topic_arn]
+}

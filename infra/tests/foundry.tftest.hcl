@@ -39,6 +39,12 @@ mock_provider "aws" {
     }
   }
 
+  mock_resource "aws_dlm_lifecycle_policy" {
+    defaults = {
+      id = "policy-0123456789abcdef0"
+    }
+  }
+
   mock_resource "aws_ssm_document" {
     defaults = {
       arn = "arn:aws:ssm:us-west-2:793680745829:document/foundry-shutdown"
@@ -321,6 +327,79 @@ run "status_alarm_targets_workloads_alerts" {
       aws_cloudwatch_metric_alarm.host_status_check.alarm_actions == toset(["arn:aws:sns:us-west-2:793680745829:alerts"])
     )
     error_message = "D18: the StatusCheckFailed alarm notifies the workloads alerts topic."
+  }
+}
+
+run "operational_alarms" {
+  command = plan
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.snapshots_missing.alarm_name == "foundry-snapshots-missing" &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.namespace == "AWS/EBS" &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.metric_name == "SnapshotsCreateCompleted" &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.dimensions == tomap({ DLMPolicyId = aws_dlm_lifecycle_policy.host.id }) &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.period == 86400 &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.evaluation_periods == 1 &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.evaluation_window[0].wall_clock_window[0].timezone == "UTC" &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.threshold == 2 &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.comparison_operator == "LessThanThreshold" &&
+      aws_cloudwatch_metric_alarm.snapshots_missing.treat_missing_data == "breaching"
+    )
+    error_message = "A UTC day with fewer than two completed policy snapshots, including no data, must alert."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.host_running_long.alarm_name == "foundry-host-running-long" &&
+      aws_cloudwatch_metric_alarm.host_running_long.namespace == "AWS/EC2" &&
+      aws_cloudwatch_metric_alarm.host_running_long.metric_name == "StatusCheckFailed" &&
+      aws_cloudwatch_metric_alarm.host_running_long.dimensions == tomap({ InstanceId = aws_instance.host.id }) &&
+      aws_cloudwatch_metric_alarm.host_running_long.statistic == "SampleCount" &&
+      aws_cloudwatch_metric_alarm.host_running_long.period == 3600 &&
+      aws_cloudwatch_metric_alarm.host_running_long.evaluation_periods == 12 &&
+      aws_cloudwatch_metric_alarm.host_running_long.datapoints_to_alarm == 12 &&
+      aws_cloudwatch_metric_alarm.host_running_long.evaluation_window[0].wall_clock_window[0].timezone == "UTC" &&
+      aws_cloudwatch_metric_alarm.host_running_long.threshold == 60 &&
+      aws_cloudwatch_metric_alarm.host_running_long.comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      aws_cloudwatch_metric_alarm.host_running_long.treat_missing_data == "notBreaching"
+    )
+    error_message = "Only 12 consecutive complete hours with 60 EC2 status samples each may trigger the long-running host alarm."
+  }
+
+  assert {
+    condition = alltrue([
+      for env in ["dev", "prod"] : (
+        aws_lambda_function.controller[env].logging_config[0].log_format == "Text" &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].alarm_name == "foundry-${env}-controller-change-failed" &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].namespace == "Foundry" &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].metric_name == "ChangeFailed" &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].dimensions == tomap({ FunctionName = "foundry-${env}-controller" }) &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].statistic == "Sum" &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].period == 300 &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].evaluation_periods == 1 &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].threshold == 1 &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].comparison_operator == "GreaterThanOrEqualToThreshold" &&
+        aws_cloudwatch_metric_alarm.controller_change_failed[env].treat_missing_data == "notBreaching"
+      )
+    ])
+    error_message = "Each controller must alert on its own first failed change in five minutes."
+  }
+
+  assert {
+    condition = alltrue([
+      for alarm in concat([
+        aws_cloudwatch_metric_alarm.snapshots_missing,
+        aws_cloudwatch_metric_alarm.host_running_long,
+        ], values(aws_cloudwatch_metric_alarm.controller_change_failed)) : (
+        alarm.actions_enabled &&
+        alarm.alarm_actions == toset(["arn:aws:sns:us-west-2:793680745829:alerts"]) &&
+        alarm.ok_actions == alarm.alarm_actions &&
+        try(length(alarm.insufficient_data_actions), 0) == 0
+      )
+    ])
+    error_message = "Operational alarms must notify only the workloads alerts topic on alarm and recovery."
   }
 }
 

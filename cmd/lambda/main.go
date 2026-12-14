@@ -78,7 +78,10 @@ func newHandler(ctx context.Context, getenv func(string) string, log *slog.Logge
 		Commands: ssmClient,
 	}
 	change := &control.Service{InstanceID: target.InstanceID, EC2: ec2Client, SSM: ssmClient}
-	return (&api.Handler{Status: service, Change: change, JoinURL: target.HTTPSURL, SiteSession: site, Log: log}).Router(), nil
+	return (&api.Handler{
+		Status: service, Change: change, JoinURL: target.HTTPSURL,
+		SiteSession: site, FunctionName: getenv("AWS_LAMBDA_FUNCTION_NAME"), Log: log,
+	}).Router(), nil
 }
 
 // localOnly guards the local listener, which acts with the developer's own AWS

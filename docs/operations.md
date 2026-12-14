@@ -104,6 +104,44 @@ arbitrary commands. Setup, once the role is applied:
 2. Add the variable `AWS_HOST_CONTROL_ROLE_ARN` with the value of
    `tofu -chdir=infra/bootstrap output -raw host_control_role_arn`.
 
+## Alerts
+
+The workloads `alerts` topic in us-west-2 sends the notifications below.
+The alarms also report recovery. None stops the host.
+
+| Notification | What to check first |
+| --- | --- |
+| `foundry-snapshots-missing` | Check the [snapshot policy](#host) and the latest completed snapshots for **both** volume IDs. Look for a policy error or a missing `project=foundry` tag. |
+| `foundry-host-running-long` | Check the current host state and ask the GM whether anyone is playing or preparing. Only [stop the host](#start-and-stop) once nobody needs it. |
+| `foundry-dev-controller-change-failed` or `foundry-prod-controller-change-failed` | Check the matching [controller log](#the-lobbys-controller) for the `start` or `stop` outcome. For `sent_not_recorded`, check the command ID before retrying. The stop was sent even though its tags were not saved. |
+| `foundry-status-check-failed` | Check the instance and system status checks in EC2. |
+| `foundry-<env>-controller-failing` | Check the function log for a crash, timeout or configuration error. |
+| `foundry-stop-failed` | Check the [Systems Manager command output](#the-lobbys-controller). This EventBridge rule reports a stop that failed after the controller sent it. |
+
+The snapshot alarm counts [DLM completions](https://docs.aws.amazon.com/ebs/latest/userguide/monitor-dlm-cw-metrics.html)
+for the last complete UTC day. Fewer than two, including no data, triggers
+the alarm. The weekly schedule uses the same policy, so Sunday completions
+can mask a missed daily run. The count alone cannot prove that each volume
+has a recovery point.
+
+The long-running alarm counts [EC2 status samples](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/viewing_metrics_with_cloudwatch.html),
+including healthy results. It needs 60 one-minute samples in each of the
+last 12 complete UTC hours. A stopped host sends no samples. A partial hour
+does not count, so a mid-hour start can take almost 13 hours to trigger the
+alarm. Missing telemetry can delay it further. Both alarms use
+[fixed clock windows](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-evaluation-window.html)
+so older samples cannot fill a gap.
+
+Each controller alerts on the first [failed change](status-api.md#logs) in
+five minutes. A quiet period is normal. The two controllers each have their
+own alarm even though they manage the same host.
+
+At [CloudWatch list prices](https://aws.amazon.com/cloudwatch/pricing/) in
+Oregon, the four new standard alarm metrics cost about $0.40 per month
+before credits or free allowances. Failed changes also incur log ingestion
+and custom metric charges. CloudWatch prorates each custom metric at
+$0.30 per month for the hours it receives data.
+
 ## DNS
 
 Cloudflare holds `foundry.craigdevjohnson.com` as an A record for
