@@ -24,7 +24,7 @@ Command, which no cloud thread has tried yet (2026-11-17). The browser steps
 | Data volume | `vol-01ef214b56c69e2ad`, ext4 label `foundry-data`, mounted on `/foundry` by `/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol01ef214b56c69e2ad` |
 | Root volume | `vol-0956156f289881032` |
 | Security group | `sg-0aa47e89292e89781`: 80/tcp and 443/tcp from anywhere, no SSH, and no 30000 ([ADR 0008](adr/0008-serve-foundry-on-443-through-nginx-on-the-host.md)) |
-| Snapshots | DLM `policy-0fb1290b3a1a8478c` on both volumes: daily at 10:00 UTC keeping 7, weekly on Sunday at 11:00 UTC keeping 4 |
+| [Snapshot policy](#check-monthly-snapshots) | DLM `policy-0fb1290b3a1a8478c` is configured in OpenTofu for 7 daily snapshots (10:00 UTC), 4 weekly (Sunday at 11:00 UTC) and 6 monthly (first of the month at 12:00 UTC) per volume |
 | Service | `foundry.service` runs `/usr/bin/node-24 /foundry/foundryvtt/main.js --dataPath=/foundry/foundrydata --port=30000` as `foundry`, with `Restart=on-failure`. `Config/options.json` launches the `blood-lords` world at start and names the proxy (`proxyPort` 443, `proxySSL` true, no `sslCert` or `sslKey`) |
 | Reverse proxy | `nginx.service` answers `https://foundry.craigdevjohnson.com` on 443 and hands requests to Foundry on `127.0.0.1:30000`; port 80 serves certbot's challenge from `/var/lib/foundry-acme` and redirects the rest to HTTPS. `/usr/local/sbin/foundry-proxy-setup` writes its configuration ([The reverse proxy](#the-reverse-proxy)) |
 
@@ -119,8 +119,8 @@ The alarms also report recovery. None stops the host.
 | `foundry-stop-failed` | Check the [Systems Manager command output](#the-lobbys-controller). This EventBridge rule reports a stop that failed after the controller sent it. |
 
 The snapshot alarm counts [DLM completions](https://docs.aws.amazon.com/ebs/latest/userguide/monitor-dlm-cw-metrics.html)
-for the last complete UTC day. Fewer than two, including no data, triggers
-the alarm. The weekly schedule uses the same policy, so Sunday completions
+across all three schedules for the last complete UTC day. Fewer than two
+completions or missing data trigger the alarm. Weekly or monthly snapshots
 can mask a missed daily run. The count alone cannot prove that each volume
 has a recovery point.
 
@@ -354,6 +354,34 @@ After a successful repair command, delete `Config/foundry.pem` and
 `Config/foundry.key`. Restart `foundry.service` only if the command
 printed `changed`, then run `certbot renew --dry-run`.
 
+## Check monthly snapshots
+
+Craig [applies the policy by hand](../infra/README.md#the-deploy-role).
+The Deploy role can only read it, so a Deploy apply that includes this
+policy change will fail. Monthly history starts with the first successful
+run after the manual apply. DLM cannot recreate earlier recovery points.
+[EBS snapshots are incremental](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-snapshots.html),
+so the [extra storage cost](https://aws.amazon.com/ebs/pricing/) depends
+on changed blocks that would otherwise expire.
+
+After the apply, check for `monthly` with `cron(0 12 1 * ? *)`, a retention
+count of 6 and tag copying enabled.
+
+```sh
+aws dlm get-lifecycle-policy --profile workloads-readonly --policy-id policy-0fb1290b3a1a8478c \
+  --query 'Policy.PolicyDetails.Schedules[].[Name,CreateRule.CronExpression,RetainRule.Count,CopyTags]' --output table
+```
+
+Once the first monthly run finishes, check for a new completed snapshot for
+each [host volume](#host). Compare both volume IDs and the start times.
+
+```sh
+aws ec2 describe-snapshots --profile workloads-readonly --owner-ids self \
+  --filters Name=tag:aws:dlm:lifecycle-policy-id,Values=policy-0fb1290b3a1a8478c \
+    Name=tag:aws:dlm:lifecycle-schedule-name,Values=monthly Name=status,Values=completed \
+  --query 'sort_by(Snapshots,&StartTime)[].[VolumeId,SnapshotId,StartTime]' --output table
+```
+
 ## Snapshot before an upgrade
 
 Take a manual backup of both volumes before a Foundry or host upgrade.
@@ -403,7 +431,11 @@ has the same ext4 label and UUID as the live data volume, so mount it only by
 its own device link, read-only. `/foundry` is mounted by volume ID, so the copy
 can't take its place.
 
-1. Pick a completed snapshot of the data volume:
+1. Pick the newest completed snapshot of the data volume that predates the
+   damage. If the last session damaged a world, compare `StartTime` with the
+   start of that session. After a long break, only a monthly snapshot may
+   be old enough. A monthly snapshot survives five later monthly runs,
+   so the recovery window is about five months.
 
    ```sh
    aws ec2 describe-snapshots --profile workloads-readonly --owner-ids self \
@@ -457,13 +489,11 @@ can't take its place.
    aws ec2 delete-volume --profile workloads-admin --volume-id <volume id>
    ```
 
-   The restore volume carries `project=foundry` (aws-design G10), the tag the
-   DLM policy selects volumes by. If the volume existed during a policy run
-   (daily from 10:00 UTC, weekly from Sunday 11:00 UTC, each starting within
-   an hour), DLM took snapshots of it. DLM stops managing them once the volume
-   is deleted, so delete them by hand; with the volume gone, no new ones can
-   appear. This filter matches only snapshots of the restore volume, never the
-   data volume snapshot you restored from:
+   The restore volume carries `project=foundry` (aws-design G10), so DLM can
+   snapshot it during any run. Runs start within an hour of 10:00 UTC daily,
+   11:00 UTC on Sundays and 12:00 UTC on the first of each month. DLM stops
+   managing those snapshots once you delete the volume, so delete them by
+   hand. The filter below matches only snapshots of the restore volume.
 
    ```sh
    aws ec2 describe-snapshots --profile workloads-readonly --owner-ids self \

@@ -72,9 +72,9 @@ earlier plan.
 _Avoid_: World backup (when the copy covers the installation rather than one world)
 
 **Scheduled recovery point**:
-A Data Lifecycle Manager snapshot of both volumes, taken daily and weekly
-whether or not Foundry is running, so it holds the data as of the snapshot.
-The first one after a session is that session's backup.
+Data Lifecycle Manager takes snapshots of each volume whether or not Foundry
+is running. It keeps 7 daily, 4 weekly and 6 monthly snapshots per volume.
+The first snapshot after a session is that session's backup.
 
 **Pre-upgrade backup**:
 A recovery copy captured before an upgrade and retained until the operator
