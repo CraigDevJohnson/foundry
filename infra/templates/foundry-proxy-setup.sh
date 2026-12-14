@@ -17,6 +17,7 @@ renewal_conf=/etc/letsencrypt/renewal/$hostname.conf
 webroot=/var/lib/foundry-acme
 http_conf=/etc/nginx/conf.d/foundry-http.conf
 https_conf=/etc/nginx/conf.d/foundry-https.conf
+cert_boot_unit=/etc/systemd/system/foundry-cert-boot.service
 options_json=/foundry/foundrydata/Config/options.json
 
 # --- nginx, from the AL2023 repositories ---
@@ -145,6 +146,32 @@ if [ -f "$renewal_conf" ] && [ -z "${RENEWED_LINEAGE:-}" ] &&
   certbot reconfigure --cert-name "$hostname" --non-interactive \
     --webroot --webroot-path "$webroot"
 fi
+
+# A persistent timer can fire at boot. Order its service after this check
+# so the two renewals do not compete for Certbot's lock.
+cert_boot_tmp=$(mktemp "$cert_boot_unit.XXXXXX")
+trap 'rm -f "$cert_boot_tmp"' EXIT
+cat >"$cert_boot_tmp" <<UNIT
+[Unit]
+Description=Renew Foundry TLS certificate at boot
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target nginx.service
+Before=certbot-renew.service
+ConditionPathExists=$renewal_conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/certbot renew --no-random-sleep-on-renew
+TimeoutStartSec=2min
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 0644 "$cert_boot_tmp"
+mv -f "$cert_boot_tmp" "$cert_boot_unit"
+trap - EXIT
+systemctl daemon-reload
+systemctl enable foundry-cert-boot.service
 
 # --- Foundry's side, which this script never writes (it is on the data volume) ---
 if [ -f "$options_json" ] && [ ! -L "$options_json" ]; then

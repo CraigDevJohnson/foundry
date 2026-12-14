@@ -136,16 +136,25 @@ challenge through nginx with the webroot authenticator
 port 80). The certificate was renewed on 2026-10-27 and expires on
 2027-01-25; the next renewal is due from about 2026-12-26.
 
-- `certbot-renew.timer` must be enabled. On the old host it was found
-  disabled.
-- The timer runs daily at 10:00 UTC with up to 15 minutes of random delay, set
-  in `/etc/systemd/system/certbot-renew.timer.d/override.conf`. Certbot renews
-  only when the certificate is close to expiry, by default about 30 days
-  before.
-- The host may be off at 10:00 UTC between sessions, so user data's override
-  also sets `Persistent=true`: a run missed while the host was off happens
-  within 15 minutes of the next start. A renewal then reloads nginx (below),
-  which keeps open connections, so nobody is disconnected.
+After the Deploy run updates the `foundry-proxy-setup` document, confirm
+nobody is playing. Run Host control's [`proxy` action](#the-reverse-proxy) once.
+User data runs the same setup on a rebuild. Both paths enable
+`foundry-cert-boot.service` for the **next boot**. A rebuilt host still needs
+its [first certificate](../infra/README.md#rebuilding-the-host).
+
+- At boot, the unit runs after `network-online.target`, `time-sync.target`
+  and `nginx.service`. If the renewal configuration exists, it runs
+  `certbot renew --no-random-sleep-on-renew`. Certbot requests a new
+  certificate only when due, normally about 30 days before expiry.
+- Foundry starts independently. If renewal fails or exceeds two minutes,
+  the unit stays failed and the journal records the reason. Both nginx
+  and Foundry keep running.
+- Keep `certbot-renew.timer` enabled. It runs daily at 10:00 UTC with up to
+  15 minutes of random delay, set in
+  `/etc/systemd/system/certbot-renew.timer.d/override.conf`.
+  `Persistent=true` catches up a missed run after the host starts.
+  If the timer fires during the boot check, `certbot-renew.service` waits
+  for that check to finish, even if it fails.
 - User data runs only at first boot, and OpenTofu ignores later changes to it.
   The host above was built on 2026-09-29, before `Persistent=true` was added,
   so its override lacks the line. The certbot package's own timer unit sets
@@ -163,8 +172,18 @@ port 80). The certificate was renewed on 2026-10-27 and expires on
   restarted and holds no copy of the certificate. `foundry.sh` must be the
   only file in that hook directory.
 
-Check the timer and the last runs through Session Manager, or with Run Command
-as above:
+After the next start, check the boot journal through Session Manager.
+The timestamps show seconds since boot. Look for Certbot to start within
+two minutes. After success, the oneshot returns to `inactive`, so
+`systemctl status` can exit with code 3. Check the journal for the result.
+
+```sh
+systemctl is-enabled foundry-cert-boot.service
+systemctl status foundry-cert-boot.service --no-pager
+journalctl -u foundry-cert-boot.service -b -o short-monotonic --no-pager
+```
+
+Check the timer and its last runs through Session Manager or Run Command.
 
 ```sh
 systemctl is-enabled certbot-renew.timer                # enabled
@@ -180,11 +199,9 @@ aws ssm send-command --profile workloads-admin \
   --query Command.CommandId --output text
 ```
 
-From anywhere, this prints the certificate nginx serves and its expiry. The timer only
-runs while the host is up, so the date changes at the first run, or catch-up
-at boot, once the certificate is within 30 days of expiry with the host
-running. If the date is still within 30 days after such a run, the renewal
-failed: read the journal.
+From anywhere, check the expiry of the certificate nginx serves. The date
+advances after a successful renewal and stays the same if renewal was not
+due. If a due certificate did not change, check the journal and deploy hook.
 
 ```sh
 openssl s_client -connect foundry.craigdevjohnson.com:443 \
@@ -221,8 +238,9 @@ host alone. `/usr/local/sbin/foundry-proxy-setup`
 ([infra/templates/foundry-proxy-setup.sh](../infra/templates/foundry-proxy-setup.sh))
 writes `/etc/nginx/nginx.conf`, `/etc/nginx/conf.d/foundry-http.conf` and,
 once the certificate exists, `/etc/nginx/conf.d/foundry-https.conf`; running
-it again rewrites them, so change the templates in Git, not the files. User
-data installs and runs it on a rebuild ([infra](../infra/README.md#rebuilding-the-host)).
+it again rewrites them, so change the templates in Git, not the files.
+The script also enables [certificate renewal at boot](#certificate-renewal).
+User data installs and runs it on a rebuild ([infra](../infra/README.md#rebuilding-the-host)).
 On a built host, a change to the proxy scripts arrives through the
 `foundry-proxy-setup` document (`infra/ci.tf`): Host control's `proxy`
 action, or `AWS_PROFILE=workloads-admin task host:proxy`, after the Deploy
