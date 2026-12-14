@@ -209,7 +209,7 @@ run "host_instance_settings" {
       strcontains(aws_instance.host.user_data, "DATA_DEVICE='/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0123456789abcdef0'"),
       strcontains(aws_instance.host.user_data, "echo \"$DATA_DEVICE /foundry ext4 defaults,nofail 0 2\" >>/etc/fstab"),
       strcontains(aws_instance.host.user_data, "ExecStart=/usr/bin/node-24 /foundry/foundryvtt/main.js"),
-      strcontains(aws_instance.host.user_data, "OnCalendar=*-*-* 10:00:00 UTC\nPersistent=true\n"),
+      strcontains(aws_instance.host.user_data, "OnCalendar=*-*-* 10:00:00 UTC\nPersistent=true\nRandomizedDelaySec=15m\n"),
       strcontains(aws_instance.host.user_data, "systemctl enable --now certbot-renew.timer"),
       strcontains(aws_instance.host.user_data, "/etc/letsencrypt/renewal-hooks/deploy/foundry.sh"),
       strcontains(aws_instance.host.user_data, "\nRestart=on-failure\nRestartSec=5\n"),
@@ -234,8 +234,8 @@ run "host_instance_settings" {
     condition = !anytrue([
       strcontains(aws_instance.host.user_data, "ExecStartPre"),
       strcontains(aws_instance.host.user_data, "mkfs"),
-      strcontains(aws_instance.host.user_data, "enable foundry"),
-      strcontains(aws_instance.host.user_data, "enable --now foundry"),
+      can(regex("(?m)\\benable\\b[^\\n]*[[:space:]\"'/]foundry(\\.service)?([^A-Za-z0-9_@.-]|$)", aws_instance.host.user_data)),
+      strcontains(aws_instance.host.user_data, "multi-user.target.wants/foundry.service"),
       strcontains(aws_instance.host.user_data, "Restart=no"),
       strcontains(aws_instance.host.user_data, "LABEL=foundry-data /foundry"),
       strcontains(aws_instance.host.user_data, "systemctl try-restart foundry.service"),
@@ -399,6 +399,42 @@ run "host_control_role_is_least_privilege" {
       ])
     )
     error_message = "foundry-proxy-setup must install the proxy scripts from this commit, including the options helper before setup, run the setup, set Foundry's proxy options (restarting it only on a change), test the renewal and check /join through nginx on the host, within 900 seconds."
+  }
+}
+
+run "boot_certificate_renewal" {
+  command = plan
+
+  assert {
+    condition = alltrue(flatten([
+      for script in [
+        aws_instance.host.user_data,
+        jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.runCommand[0],
+        ] : [
+        for expected in [
+          "cert_boot_unit=/etc/systemd/system/foundry-cert-boot.service",
+          "cat >\"$cert_boot_tmp\" <<UNIT\n[Unit]",
+          "Wants=network-online.target time-sync.target",
+          "After=network-online.target time-sync.target nginx.service",
+          "Before=certbot-renew.service",
+          "ConditionPathExists=$renewal_conf",
+          "[Service]\nType=oneshot\nExecStart=/usr/bin/certbot renew --no-random-sleep-on-renew",
+          "TimeoutStartSec=2min",
+          "[Install]\nWantedBy=multi-user.target",
+          "mv -f \"$cert_boot_tmp\" \"$cert_boot_unit\"",
+          "systemctl daemon-reload\nsystemctl enable foundry-cert-boot.service",
+        ] : strcontains(script, "\n${expected}\n")
+      ]
+    ]))
+    error_message = "User data and Host control must enable a boot renewal that runs after nginx and before a missed timer run."
+  }
+
+  assert {
+    condition = !can(regex(
+      "(?m)^(After|Before|Requires|Requisite|Wants|BindsTo|PartOf|WantedBy|RequiredBy)=.*\\bfoundry(-cert-boot)?\\.service\\b",
+      aws_instance.host.user_data,
+    ))
+    error_message = "Foundry must start independently of certificate renewal."
   }
 }
 

@@ -6,6 +6,8 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- The host checks whether its certificate needs renewal at boot without
+  waiting for the daily timer or delaying Foundry (refs #68).
 - `task host:snapshot` backs up both volumes of the stopped host before
   an upgrade. Use the printed `task host:snapshot:inspect` command to
   check the same request after an interruption (refs #63).
