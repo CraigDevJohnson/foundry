@@ -2,8 +2,7 @@ name: Host control
 
 # Starts, stops or checks the Foundry host by running the Taskfile's host
 # tasks with the foundry-host-control-ci role (infra/bootstrap/roles.tf,
-# its permissions in infra/ci.tf). Stop shuts Foundry down with
-# /foundry/stop_foundry.sh before stopping the instance.
+# its permissions in infra/ci.tf).
 # Stop is End session. It takes no backup of its own; the next scheduled
 # snapshot holds the finished session.
 # Proxy runs the foundry-proxy-setup document on the host (ADR 0008): it

@@ -67,21 +67,35 @@ AWS_PROFILE=workloads-admin task host:stop        # shut Foundry down, then stop
 AWS_PROFILE=workloads-admin task host:snapshot    # snapshot both volumes of the stopped host before an upgrade
 ```
 
-`host:stop` first runs `/foundry/stop_foundry.sh` through Run Command, using
-the parameterless `foundry-shutdown` document
-(`infra/templates/foundry-shutdown.sh`), then `systemctl stop foundry.service`, and
-checks for 90 seconds that nothing listens on port 30000 and no live process
-runs in `/foundry`, runs a `foundry` or `foundryvtt` executable, or names
-`foundryvtt`, `/foundry/` or `--dataPath` (which also catches relative launches
-such as `node main.js`). It then flushes the data volume with `sync -f`, which
-reports writeback errors. If the script is missing, the service stop or the
-flush fails, a process can't be inspected, or Foundry is still running, it
-leaves the host
-running and exits non-zero. A failing script alone doesn't stop it, since the
-service stop and the process check decide. Stopping disconnects everyone, so
-check that nobody is playing first. `host:stop` does nothing if the host is
-already stopped, and only waits if it is already stopping; on a host that is
-still starting it waits for it to boot, then shuts down as usual.
+Check that nobody is playing or preparing before you stop the host. A stop
+disconnects everyone.
+
+`host:stop` runs the parameterless `foundry-shutdown` document through SSM Run
+Command. The [shutdown script](../infra/templates/foundry-shutdown.sh) runs
+`systemctl stop foundry.service`. It leaves processes outside the unit alone.
+It checks port 30000 for listeners and scans `/proc` for possible writers
+up to 90 times, waiting one second between checks. A process blocks the
+stop if any of these conditions holds.
+
+- Its working directory or executable is under `/foundry`. This catches
+  relative launches such as `node main.js` in `/foundry/foundryvtt`.
+- Its executable is named `foundry` or `foundryvtt`, or is inside a
+  `foundryvtt` directory.
+- Its command line names `foundryvtt`, `/foundry/` or `--dataPath`.
+
+Once both checks pass, `sync -f /foundry` flushes the volume and reports
+writeback errors. Only then does the task stop the instance.
+
+The host stays on if any step fails. This includes a process the script
+can't inspect or a PID reused during the scan. Read the Run Command output.
+Even an idle shell in `/foundry` can block the stop. Run `cd /` in that shell.
+If you started Foundry outside the unit, shut it down cleanly where you
+started it. Leave the host running until you can account for every reported
+process and listener. Then check nobody is playing and retry `task host:stop`.
+
+`host:stop` does nothing if the host is stopped. It waits if the host is
+stopping. If the host is starting, it waits for boot and then shuts down.
+
 `host:start` on a running host only waits for Foundry. `foundry.service` is enabled, so Foundry starts
 with the host.
 
@@ -570,9 +584,10 @@ host stays on, as with `host:stop`.
 
 A failed, timed-out or cancelled `foundry-stop` emails through the workloads
 `alerts` topic (the `foundry-stop-failed` EventBridge rule). Foundry may then be
-down while the host runs. Read the command's output, then stop it with
-`task host:stop` or the Host control workflow, or start Foundry again. The
-alert names the command (`command-id`), and the host's `foundry:stop-command`
+down while the host runs. Read the command's output and
+[resolve the cause](#start-and-stop). Then retry with `task host:stop` or
+the Host control workflow, or start Foundry again. The alert names the
+command (`command-id`), and the host's `foundry:stop-command`
 tag holds the latest one. Reading command output uses `workloads-admin`, so an
 agent asks Craig first:
 

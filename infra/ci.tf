@@ -38,7 +38,7 @@ resource "aws_ssm_document" "shutdown" {
 
   content = jsonencode({
     schemaVersion = "2.2"
-    description   = "Shut Foundry down with /foundry/stop_foundry.sh and systemd before the host stops"
+    description   = "Stop foundry.service, check for writers and listeners, then flush /foundry before the host stops"
     mainSteps = [{
       action = "aws:runShellScript"
       name   = "shutdownFoundry"

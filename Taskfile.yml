@@ -143,14 +143,15 @@ tasks:
         silent: true
 
   host:stop:
-    desc: Shut Foundry down with /foundry/stop_foundry.sh, then stop the host
+    desc: Stop foundry.service and verify shutdown before stopping the host
     summary: |
       Shut Foundry down safely, then stop the host.
 
-      Runs /foundry/stop_foundry.sh on the host through SSM Run Command, then
-      stops foundry.service and checks that no Foundry process is left. If any
-      of that fails, the host is left running. Make sure nobody is playing
-      first: this disconnects everyone.
+      Check that nobody is playing or preparing. This disconnects everyone.
+      The SSM command stops foundry.service, checks for processes writing
+      Foundry data and listeners on port 30000, then flushes /foundry. If
+      any step fails, the host stays on. See docs/operations.md#start-and-stop
+      before retrying.
 
       This is End session. It takes no backup of its own; the next scheduled
       snapshot holds the finished session.

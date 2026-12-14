@@ -75,7 +75,7 @@ resource "aws_ssm_document" "stop" {
 
   content = jsonencode({
     schemaVersion = "2.2"
-    description   = "Shut Foundry down with /foundry/stop_foundry.sh and systemd, then power the host off"
+    description   = "Stop foundry.service and schedule power-off only after the checks and data flush succeed"
     mainSteps = [{
       action = "aws:runShellScript"
       name   = "stopFoundryAndHost"
