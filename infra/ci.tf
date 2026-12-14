@@ -2,10 +2,7 @@
 # (aws-design §5.6). The Host control workflow assumes foundry-host-control-ci
 # through the workloads GitHub OIDC provider, which aws-setup owns, and only
 # from this repository's foundry-host environment. infra/bootstrap makes the
-# role and owns that trust (ADR 0007); this root sets its inline policy. It can
-# start and stop only this instance, and the only commands it can run there
-# are the parameterless foundry-shutdown and foundry-proxy-setup documents, so
-# it can't run arbitrary shell as root on the host.
+# role and owns that trust (ADR 0007). This root sets its inline policy.
 
 locals {
   host_control_role_name = "foundry-host-control-ci"
@@ -45,6 +42,31 @@ resource "aws_ssm_document" "shutdown" {
       inputs = {
         timeoutSeconds = "300"
         runCommand     = [file("${path.module}/templates/foundry-shutdown.sh")]
+      }
+    }]
+  })
+}
+
+resource "aws_ssm_document" "diagnose" {
+  name            = "foundry-diagnose"
+  document_type   = "Command"
+  document_format = "JSON"
+
+  content = jsonencode({
+    schemaVersion = "2.2"
+    description   = "Report Foundry host health without changing services or packages"
+    mainSteps = [{
+      action = "aws:runShellScript"
+      name   = "diagnoseFoundry"
+      inputs = {
+        timeoutSeconds = "45"
+        runCommand = [<<-SCRIPT
+          #!/bin/bash
+          exec /usr/bin/python3 -I -B - <<'FOUNDRY_DIAGNOSE'
+          ${chomp(file("${path.module}/templates/foundry_diagnose.py"))}
+          FOUNDRY_DIAGNOSE
+        SCRIPT
+        ]
       }
     }]
   })
@@ -116,6 +138,7 @@ data "aws_iam_policy_document" "host_control" {
       aws_instance.host.arn,
       aws_ssm_document.shutdown.arn,
       aws_ssm_document.proxy_setup.arn,
+      aws_ssm_document.diagnose.arn,
     ]
   }
 

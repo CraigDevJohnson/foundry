@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- [Diagnose](docs/operations.md#diagnose-the-host) in Host control reports
+  service health, capacity, certificate renewal and installed versions
+  without an interactive shell (refs #75).
 - [End session](docs/operations.md#start-and-stop) now uses only systemd
   to stop Foundry. If a process outside `foundry.service` could still
   write Foundry data, the host stays on (refs #72).
