@@ -303,8 +303,9 @@ run "workloads_snapshot_policy" {
       ]) == jsonencode([
       { name = "daily", copy = true, time = "10:00", interval = 24, cron = null, keep = 7 },
       { name = "weekly", copy = true, time = null, interval = null, cron = "cron(0 11 ? * SUN *)", keep = 4 },
+      { name = "monthly", copy = true, time = null, interval = null, cron = "cron(0 12 1 * ? *)", keep = 6 },
     ])
-    error_message = "Expected daily 10:00 UTC keeping 7 and weekly Sunday 11:00 UTC keeping 4."
+    error_message = "Expected 7 daily snapshots at 10:00 UTC, 4 weekly on Sundays at 11:00 UTC, and 6 monthly on the first at 12:00 UTC, all with copied tags."
   }
 
   assert {

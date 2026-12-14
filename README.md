@@ -48,12 +48,14 @@ interview on 2026-09-08; the ADRs below record where the backend changed since.
   Automatic player detection is not required.
 - If End session cannot shut Foundry down cleanly, keep the host running and
   report the failure.
-- Back up both EBS volumes with a Data Lifecycle Manager policy in us-west-2:
-  daily snapshots at 10:00 UTC keeping 7, and weekly snapshots on Sundays at
-  11:00 UTC keeping 4 ([infra](infra/README.md)). Keep each manual pre-upgrade
-  snapshot until the upgrade is verified. Recovery is best effort, about
-  24 hours; there is no recovery Region, cross-Region copy, vault lock or legal
-  hold ([aws-design §6.2 and §9.3](https://github.com/CraigDevJohnson/aws-setup/blob/main/aws-design.md#62-foundry-game-server-repo-foundry)).
+- Use [Data Lifecycle Manager](infra/README.md) in us-west-2 to keep 7 daily,
+  4 weekly and 6 monthly snapshots of each EBS volume so the GM can
+  [restore a world](docs/operations.md#restore-from-a-snapshot) from a point
+  before the last session even after about five months without play.
+  Keep each manual pre-upgrade snapshot until the upgrade is verified.
+  Recovery is best effort, about 24 hours. There is no recovery Region,
+  cross-Region copy, vault lock or legal hold
+  ([aws-design §6.2 and §9.3](https://github.com/CraigDevJohnson/aws-setup/blob/main/aws-design.md#62-foundry-game-server-repo-foundry)).
 - Test a restore once after the snapshot policy is set up. There is no
   restore-drill calendar. That test passed on 2026-09-29, from a manual
   post-migration snapshot of the data volume

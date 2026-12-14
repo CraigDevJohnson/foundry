@@ -1,7 +1,3 @@
-# Snapshot policy for the workloads host (aws-design §6.2 and §9.3): both
-# volumes, daily at 10:00 UTC keeping 7 and weekly on Sunday at 11:00 UTC
-# keeping 4. Take a manual snapshot before upgrades (docs/operations.md).
-
 locals {
   host_snapshot_target_tag = {
     key   = "project"
@@ -44,7 +40,7 @@ resource "aws_iam_role_policy_attachment" "host_dlm" {
 }
 
 resource "aws_dlm_lifecycle_policy" "host" {
-  description        = "Foundry daily and weekly EBS snapshots"
+  description        = "Foundry scheduled EBS snapshots"
   execution_role_arn = aws_iam_role.host_dlm.arn
   state              = "ENABLED"
 
@@ -79,6 +75,19 @@ resource "aws_dlm_lifecycle_policy" "host" {
 
       retain_rule {
         count = 4
+      }
+    }
+
+    schedule {
+      name      = "monthly"
+      copy_tags = true
+
+      create_rule {
+        cron_expression = "cron(0 12 1 * ? *)"
+      }
+
+      retain_rule {
+        count = 6
       }
     }
   }

@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- The snapshot policy keeps 6 monthly snapshots per volume so the GM can
+  [restore a world](docs/operations.md#restore-from-a-snapshot) from before
+  the last session after a long break (refs #70).
 - Foundry [alerts](docs/operations.md#alerts) when too few snapshots
   complete, the host runs for 12 hours, or a controller fails to start the
   host, send a stop or record it (refs #69).
