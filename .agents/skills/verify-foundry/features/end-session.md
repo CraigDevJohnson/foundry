@@ -20,7 +20,7 @@ End session shuts Foundry down cleanly and then stops the host: `POST /server/st
 
 ## How to get to it (user POV)
 
-- A Member with the `foundry` or `foundry-admin` grant ends the session in The Lobby and confirms nobody is playing. The site sends a signed `POST /server/stop` with `{"nobody_playing": true}` to the controller's Function URL and names the Member in `X-Lobby-Member`. Drive this entry point with `control-foundry invoke`.
+- A Member with [Foundry Admin access](../../../../CONTEXT.md#operator) confirms nobody is playing and ends the session at `/foundry/admin`. The site sends a signed `POST /server/stop` with `{"nobody_playing": true}` to the controller's Function URL and names the Member in `X-Lobby-Member`. Drive this entry point with `control-foundry invoke`.
 - An operator starts the controller with `task run` and sends it the same `POST /server/stop` with curl, on port 8083 of this computer. That port stops the real host, with real credentials: never send it a request to verify. Drive this entry point with `control-foundry request`, which asks the run's own local port.
 
 ## Driving it with control-foundry

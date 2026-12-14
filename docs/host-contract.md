@@ -6,10 +6,12 @@
 > `host/templates/foundry.service` as `infra/host.tf` edits it (no
 > `foundry-host preflight` line, `/usr/bin/node-24`, `Restart=on-failure`), so
 > the unit template is still a deployed input. No `foundry-host` wrapper is
-> installed: the host mounts `/foundry` by its volume ID and renews its
-> certificate with `certbot-renew.timer`, whose deploy hook restarts Foundry.
-> For the current host see [operations](operations.md). Apart from the unit
-> template, this contract describes the offline tools in `host/`.
+> installed. The host mounts `/foundry` by its volume ID.
+> `certbot-renew.timer` checks daily for a renewal. After
+> [certificate renewal](operations.md#certificate-renewal), the deploy hook
+> checks the nginx configuration and reloads nginx without restarting Foundry.
+> Apart from the unit template, this contract describes the offline tools
+> in `host/`.
 
 Contract version 1 implements the offline slice in [issue #5](https://github.com/CraigDevJohnson/foundry/issues/5).
 [Adoption and rollback](host-adoption.md) is a separate, human-authorized live

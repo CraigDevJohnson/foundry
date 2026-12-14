@@ -16,16 +16,11 @@ There is one function per Lobby site environment, `foundry-dev-controller` and
 `site-<env>-server`. The site's permissions boundary lets that role invoke only
 functions named `*-<env>-*`, which is why the environment is in the name.
 
-The site checks the Member's `foundry` grant before it calls, and the
-controller believes the site's request without a sign-in of its own, so among
-Members that grant is the gate on who sees the status. This first slice only reads:
-`GET /server` reports EC2's state, the Systems Manager agent's connectivity and
-whether Foundry's join page answers ([status API](../status-api.md)). Mutating
-actions such as start and stop come later as their own routes, and will log
-the Member the site names in `X-Lobby-Member` once they have checked that the
-site's role signed the request. Until then, start and stop stay
-with the Host control workflow and `task host:start` and `task host:stop`.
-[ADR 0006](0006-the-lobby-starts-and-stops-the-host.md) adds them.
+The first version only read status. `GET /server` reports EC2's state,
+the Systems Manager agent's connectivity and whether Foundry's join page
+answers ([status API](../status-api.md)).
+[ADR 0006](0006-the-lobby-starts-and-stops-the-host.md) added start and
+stop alongside Host control, `task host:start` and `task host:stop`.
 
 ## What this supersedes
 
@@ -62,9 +57,8 @@ and §13).
   `lambda:InvokeFunctionUrl`, such as the admin profile, can call it too, as
   the deploy check in [infra/README.md](../../infra/README.md) does. An
   unsigned request gets `403` from AWS and never reaches the controller.
-- The controller never sees the Member's grants. Among Members, the site's
-  `foundry` grant is the gate: anyone the site lets onto `/foundry` sees the
-  status.
+- The site checks [Member access](../../CONTEXT.md#operator). The controller
+  never sees the Member's grants.
 - A mutating route must not take `X-Lobby-Member` on any signed caller's
   word. Before it trusts the header, it checks that the caller the Function
   URL verified (the request context's `authorizer.iam.userArn`) is the site
