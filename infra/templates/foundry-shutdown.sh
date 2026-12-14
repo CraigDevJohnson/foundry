@@ -4,21 +4,9 @@
 # exits non-zero, and host:stop then leaves the instance running.
 set -u
 
-root=
+proc_root=/proc
 if (( EUID != 0 )); then
-  root=${FOUNDRY_TEST_ROOT:-}
-fi
-script="$root/foundry/stop_foundry.sh"
-if [ ! -f "$script" ]; then
-  echo "$script is missing; leaving Foundry and the host running" >&2
-  exit 1
-fi
-
-echo "Running $script"
-# The legacy script may exit non-zero when Foundry is already stopped. The
-# service stop and the process check below decide the outcome.
-if ! bash "$script"; then
-  echo "$script failed; checking Foundry anyway" >&2
+  proc_root=${PROC_ROOT:-$proc_root}
 fi
 
 if ! systemctl stop foundry.service; then
@@ -35,7 +23,7 @@ fi
 # inspected.
 foundry_writers() {
   local dir pid stat fields state flags started cwd exe cmdline
-  for dir in "$root/proc"/[0-9]*; do
+  for dir in "$proc_root"/[0-9]*; do
     pid=${dir##*/}
     [ "$pid" = "$$" ] || [ "$pid" = "$BASHPID" ] && continue
     # Zombies have exited and kernel threads (PF_KTHREAD) can't write files.

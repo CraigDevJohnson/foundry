@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- [End session](docs/operations.md#start-and-stop) now uses only systemd
+  to stop Foundry. If a process outside `foundry.service` could still
+  write Foundry data, the host stays on (refs #72).
 - The snapshot policy keeps 6 monthly snapshots per volume so the GM can
   [restore a world](docs/operations.md#restore-from-a-snapshot) from before
   the last session after a long break (refs #70).

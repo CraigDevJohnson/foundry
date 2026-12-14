@@ -8,7 +8,6 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'infra/templates/foundry-shutdown.sh'
 
-LEGACY = 'bash ./foundry/stop_foundry.sh'
 STOP = 'systemctl stop foundry.service'
 PORT = 'ss -H -ltn sport = :30000'
 SYNC = 'sync -f /foundry'
@@ -17,10 +16,9 @@ SYNC = 'sync -f /foundry'
 DOUBLES = r'''
 command_not_found_handle() { echo "unexpected $*" >>calls; return 127; }
 kill() { echo "kill $*" >>calls; return 1; }
-bash() { echo "bash $*" >>calls; [[ $scenario != legacy ]]; }
 systemctl() {
   echo "systemctl $*" >>calls
-  [[ $root == . && $scenario != systemctl ]] || return 1
+  [[ $proc_root == ./proc && $scenario != systemctl ]] || return 1
   if [[ -d proc/self ]]; then
     read -r _ rest <proc/self/stat
     echo "$$ $rest" >proc/self/stat
@@ -74,9 +72,6 @@ class ShutdownScriptTests(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.proc = self.directory / 'proc'
         self.proc.mkdir()
-        self.legacy = self.directory / 'foundry/stop_foundry.sh'
-        self.legacy.parent.mkdir()
-        self.legacy.touch()
         (self.directory / 'doubles').write_text(DOUBLES)
         (self.directory / 'bin').mkdir()
         for name in ('readlink', 'tr'):
@@ -97,12 +92,12 @@ class ShutdownScriptTests(unittest.TestCase):
         source = '\n'.join(line for line in SCRIPT.read_text().splitlines()
                            if not line.lstrip().startswith('#'))
         self.assertNotRegex(source, r'/s?bin/')
-        self.assertNotRegex(source, r'(?<!\$root)/(proc\b|foundry/stop_foundry\.sh)')
+        self.assertNotIn('/proc/', source)
         log = self.directory / 'calls'
         log.write_text('')
         result = subprocess.run(
             [self.bash, SCRIPT], cwd=self.directory, timeout=5, capture_output=True, text=True,
-            env={'PATH': './bin', 'BASH_ENV': './doubles', 'FOUNDRY_TEST_ROOT': '.', 'scenario': scenario},
+            env={'PATH': './bin', 'BASH_ENV': './doubles', 'PROC_ROOT': './proc', 'scenario': scenario},
         )
         self.assertEqual(result.returncode, 1 if error else 0, result.stderr)
         self.assertEqual(log.read_text().splitlines(), calls, result.stderr)
@@ -113,14 +108,14 @@ class ShutdownScriptTests(unittest.TestCase):
             self.assertIn('Foundry is stopped', result.stdout)
         return result.stderr
 
-    def test_clean_stop_ignores_legacy_failure(self):
+    def test_clean_stop_syncs_the_data_volume(self):
         self.process(('node', '/srv/app/main.js'), exe='/usr/bin/node (deleted)')
         self.process(('bash',), cwd='/foundry', pid='self')
         for pid, state, flags in ((2, 'Z', 0), (3, 'S', 0x00200000), (4, 'X', 0), (5, 'x', 0)):
             process = self.process((), pid=pid, state=state, flags=flags)
             (process / 'cwd').unlink()
             (process / 'exe').unlink()
-        self.shutdown([LEGACY, STOP, PORT, SYNC], scenario='legacy')
+        self.shutdown([STOP, PORT, SYNC])
 
     def test_writers_block_shutdown_without_a_listener(self):
         app = '/foundry/foundryvtt'
@@ -163,7 +158,7 @@ class ShutdownScriptTests(unittest.TestCase):
             with self.subTest(args=args, cwd=cwd, exe=exe):
                 process = self.process(args, cwd, exe, pid=2)
                 try:
-                    stderr = self.shutdown([LEGACY, STOP, PORT, 'sleep 1', PORT, 'sleep 1'],
+                    stderr = self.shutdown([STOP, PORT, 'sleep 1', PORT, 'sleep 1'],
                                            'Foundry is still running')
                     self.assertIn('2 ' + ' '.join(args), stderr)
                 finally:
@@ -172,7 +167,7 @@ class ShutdownScriptTests(unittest.TestCase):
     def test_writer_with_a_closing_parenthesis_in_its_name_is_not_a_zombie(self):
         process = self.process(cwd='/foundry')
         (process / 'stat').write_text(process_stat(1, name='node) Z 0 0 0'))
-        self.shutdown([LEGACY, STOP, PORT, 'sleep 1', PORT, 'sleep 1'], 'Foundry is still running')
+        self.shutdown([STOP, PORT, 'sleep 1', PORT, 'sleep 1'], 'Foundry is still running')
 
     def test_uninspectable_live_process_blocks_shutdown(self):
         for detail in ('stat', 'cmdline', 'cwd', 'exe', 'empty cmdline', 'unreadable cmdline'):
@@ -185,40 +180,36 @@ class ShutdownScriptTests(unittest.TestCase):
                         (process / 'cmdline').chmod(0)
                     else:
                         (process / detail).unlink()
-                    self.shutdown([LEGACY, STOP], 'Cannot inspect process 1')
+                    self.shutdown([STOP], 'Cannot inspect process 1')
                 finally:
                     shutil.rmtree(process)
 
     def test_reused_pid_blocks_shutdown(self):
         process = self.process()
         (process / 'stat.next').write_text(process_stat(1, start=43))
-        self.shutdown([LEGACY, STOP], 'Process 1 changed during inspection')
+        self.shutdown([STOP], 'Process 1 changed during inspection')
 
     def test_vanished_writer_is_skipped(self):
         process = self.process(cwd='/foundry')
-        self.shutdown([LEGACY, STOP, PORT, SYNC], scenario='vanish')
+        self.shutdown([STOP, PORT, SYNC], scenario='vanish')
         self.assertFalse(process.exists())
 
     def test_rechecks_before_sync_when_a_writer_exits(self):
         self.process(cwd='/foundry')
-        self.shutdown([LEGACY, STOP, PORT, 'sleep 1', PORT, SYNC], scenario='drain')
+        self.shutdown([STOP, PORT, 'sleep 1', PORT, SYNC], scenario='drain')
 
     def test_new_writer_blocks_shutdown_after_the_listener_exits(self):
         self.process(cwd='/foundry', pid=2).rename(self.proc / 'late')
-        error = self.shutdown([LEGACY, STOP, PORT, 'sleep 1', PORT, 'sleep 1'],
+        error = self.shutdown([STOP, PORT, 'sleep 1', PORT, 'sleep 1'],
                               'Foundry is still running')
         self.assertIn('2 node app.js', error)
         self.assertNotIn('Listening on port 30000', error)
 
     def test_listener_blocks_shutdown(self):
-        self.shutdown([LEGACY, STOP, PORT, 'sleep 1', PORT, 'sleep 1'],
+        self.shutdown([STOP, PORT, 'sleep 1', PORT, 'sleep 1'],
                       'Listening on port 30000', scenario='listener')
 
-    def test_missing_legacy_script_stops_before_service(self):
-        self.legacy.unlink()
-        self.shutdown([], 'is missing')
-
     def test_command_failures_leave_host_running(self):
-        self.shutdown([LEGACY, STOP], 'systemctl stop foundry.service failed', scenario='systemctl')
-        self.shutdown([LEGACY, STOP, PORT], 'Could not check port 30000', scenario='ss')
-        self.shutdown([LEGACY, STOP, PORT, SYNC], 'sync of /foundry failed', scenario='sync')
+        self.shutdown([STOP], 'systemctl stop foundry.service failed', scenario='systemctl')
+        self.shutdown([STOP, PORT], 'Could not check port 30000', scenario='ss')
+        self.shutdown([STOP, PORT, SYNC], 'sync of /foundry failed', scenario='sync')
