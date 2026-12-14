@@ -16,7 +16,7 @@ Start session starts the host for play or preparation: `POST /server/start` star
 
 ## How to get to it (user POV)
 
-- A Member with the `foundry` or `foundry-admin` grant starts the host in The Lobby. The site sends a signed `POST /server/start` to the controller's Function URL and names the Member in `X-Lobby-Member`. Drive this entry point with `control-foundry invoke`.
+- A Member with [Foundry Admin access](../../../../CONTEXT.md#operator) starts the host at `/foundry/admin`. The site sends a signed `POST /server/start` to the controller's Function URL and names the Member in `X-Lobby-Member`. Drive this entry point with `control-foundry invoke`.
 - An operator starts the controller with `task run` and sends it the same `POST /server/start` with curl, on port 8083 of this computer. That port starts the real host, with real credentials: never send it a request to verify. Drive this entry point with `control-foundry request`, which asks the run's own local port.
 
 ## Driving it with control-foundry

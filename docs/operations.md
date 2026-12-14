@@ -55,9 +55,11 @@ These are the Start session and End session actions in
 [CONTEXT.md](../CONTEXT.md). A stop takes no backup of its own: the latest
 recovery point is the last scheduled snapshot, and the next one holds the
 finished session (Craig's choice, 2026-10-16, [#7](https://github.com/CraigDevJohnson/foundry/issues/7)).
-The Lobby's site can start and stop the host too, through the controller
-([below](#the-lobbys-controller)), but no page offers it yet: `/foundry` shows
-only the status.
+
+In The Lobby, use `/foundry` for status and the join link. Only Foundry Admin
+at `/foundry/admin` offers **Start Foundry** and **Stop Foundry**. See
+[who has access](../CONTEXT.md#operator) and
+[how the controller handles these requests](#the-lobbys-controller).
 
 The Taskfile's host tasks find the host by its `Name=foundry` and
 `project=foundry` tags, so they keep working after a rebuild. Locally they use
@@ -304,18 +306,11 @@ while nobody is playing: `sudo systemctl start certbot-renew.service`. Certbot
 renews only when the certificate is due, and the deploy hook then reloads
 nginx.
 
-`scripts/live-checks.py` does the whole check from Craig's computer in one
-sitting (first run on 2026-10-27, recorded on
-[#25](https://github.com/CraigDevJohnson/foundry/issues/25)): it
-starts the host with Host control, reads the timer, the hook, nginx and the
-renewal's authenticator through Run Command with `workloads-admin`, adds
-`Persistent=true` and relinks the hook if they are missing, renews now,
-checks `/join` and that nginx serves the lineage's certificate from outside,
-waits for the browser checks, ends the session with Host control, and writes
-a record to post on the issue. Every command it runs is
-printed first; `--no-renew`, `--keep-running` and `--no-browser-pause` skip
-the matching steps. It asks its questions at a terminal, so a cloud thread
-can't run it as it is.
+[`scripts/live-checks.py`](../scripts/live-checks.py) records the one-off
+checks for [#25](https://github.com/CraigDevJohnson/foundry/issues/25).
+It can change the host. Its fixed expiry check passes for any certificate
+that expires after 2026-11-17. To verify a new renewal, use the OpenSSL
+command above to compare the expiry dates before and after renewal.
 
 ## The reverse proxy
 
@@ -611,15 +606,16 @@ The Lobby's Foundry Tool reads the host's state from the controller,
 environment (`infra/controller.tf`; deploying it is in
 [infra](../infra/README.md#the-controller)): EC2's state, the SSM
 agent's connectivity, whether `/join` answers and whether a stop is under way.
-A Member with the site's `foundry` or `foundry-admin` grant can also start and stop the host
-through it ([ADR 0006](adr/0006-the-lobby-starts-and-stops-the-host.md),
-[status API](status-api.md)), though no Lobby page offers that yet: `/foundry`
-shows only the status. A start is an EC2 start. A stop, once the Member
-confirms nobody is playing, sends the `foundry-stop` document: the same
-shutdown as `host:stop` (above) and, only if that succeeds, a power-off a
-minute later, which EC2 turns into a stop because the host's
-instance-initiated shutdown behavior is `stop`. If the shutdown fails, the
-host stays on, as with `host:stop`.
+
+The Lobby checks [Member access](../CONTEXT.md#operator) before it calls
+the [status API](status-api.md). Only Foundry Admin offers the start and
+stop actions described in [ADR 0006](adr/0006-the-lobby-starts-and-stops-the-host.md).
+
+A start asks EC2 to start the instance. Once the Member confirms nobody
+is playing, a stop sends the `foundry-stop` document. It runs the same
+shutdown as `host:stop`. If shutdown fails, the host stays on. If it
+succeeds, the document schedules power-off one minute later. EC2 stops
+the instance because its instance-initiated shutdown behavior is `stop`.
 
 A failed, timed-out or cancelled `foundry-stop` emails through the workloads
 `alerts` topic (the `foundry-stop-failed` EventBridge rule). Foundry may then be

@@ -21,11 +21,12 @@ that environment's site role, `site-<env>-server`. The site signs each request
 ([the-lobby ADR 0006](https://github.com/CraigDevJohnson/the-lobby/blob/main/docs/adr/0006-signed-requests-to-tool-backends.md));
 an unsigned request gets `403` from AWS and never reaches the controller.
 
-The controller does no sign-in of its own. The site checks the Member's grant
-before it calls: `foundry` or `foundry-admin`, for the status and for start
-and stop alike.
-Those grants are the gate on which Members see the status and change the
-host. The site names the Member in the `X-Lobby-Member` header. Reads ignore it
+The Lobby signs Members in and checks [their grants](../CONTEXT.md#operator)
+before calling the controller. The player page (`/foundry`) and Foundry Admin
+(`/foundry/admin`) both read status. Only Foundry Admin offers start and stop.
+The controller does not check Member grants.
+
+The site names the Member in the `X-Lobby-Member` header. Reads ignore it
 and never log it. Start and stop log it as who asked, but only when the
 request was signed by this environment's site role (see [Who asked](#who-asked)).
 

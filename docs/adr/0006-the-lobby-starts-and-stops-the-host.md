@@ -5,12 +5,13 @@ date: 2026-10-14
 
 # The Lobby starts and stops the host
 
-Craig chose start and stop for The Lobby (2026-10-14). The controller gets
-two routes, `POST /server/start` and `POST /server/stop`
-([status API](../status-api.md)), and The Lobby's site offers them to every
-Member with Foundry access, its `foundry` or `foundry-admin` grant (Craig's
-choice, 2026-10-14). Its player page at `/foundry` stays status only until a
-later page adds the buttons.
+Craig chose start and stop for The Lobby on 2026-10-14. The controller
+provides `POST /server/start` and `POST /server/stop`
+([status API](../status-api.md)).
+
+> **Access decision superseded on 2026-11-14.** Craig moved start and stop
+> to Foundry Admin. See the [current access rule](../../CONTEXT.md#operator)
+> and [The Lobby's record](https://github.com/CraigDevJohnson/the-lobby/blob/main/docs/foundry-backend.md#how-the-site-calls-it).
 
 A start is one EC2 `StartInstances` on the host. A stop sends the host a new
 Systems Manager command document, `foundry-stop`

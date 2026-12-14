@@ -28,16 +28,20 @@ _Avoid_: Management plane
 The compute environment on which the hosted Foundry VTT application runs.
 _Avoid_: Foundry VTT (when referring to the machine)
 
+<a name="operator"></a>
+
 **Operator**:
-The person responsible for managing the hosted installation and its host.
-Craig is the operator. Any Member with The Lobby's `foundry` or `foundry-admin`
-grant may also start and stop the host (ADR 0006).
+Craig manages the hosted installation and its host.
+The Lobby checks each Member's grants before calling the controller.
+Members with `foundry` or `foundry-admin` can see the host's status and
+the join link on `/foundry`. Only Members with `foundry-admin` can start
+or stop the host through Foundry Admin (`/foundry/admin`).
+The controller does not check Member grants.
 _Avoid_: Player (when referring to management authority)
 
 **Player**:
-A person using the hosted Foundry VTT application for tabletop play. Participation
-in a game does not itself grant management authority; a Member's Foundry grant
-in The Lobby does, for start and stop only.
+A person using the hosted Foundry VTT application for tabletop play.
+Playing in a game does not grant permission to manage the host.
 
 **Foundry VTT service**:
 The running Foundry VTT application on the host. Restarting this service is a

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Historical check for #25. This script changes the host and compares expiry
+# with 2026-11-17. Use docs/operations.md for current renewal checks.
 """Run the live checks of issue #25 on the Foundry host, from Craig's computer.
 
 The checks need the running host and the workloads-admin profile, which only

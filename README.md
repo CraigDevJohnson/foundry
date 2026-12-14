@@ -7,17 +7,15 @@
 The management plane for Craig's hosted Foundry Virtual Tabletop (Foundry VTT)
 application and the AWS EC2 instance that runs it.
 
-This repository owns the tools for operating that installation. The first
-release supports a game with at most five concurrent users. Craig operates it,
-and The Lobby's site lets any Member with its `foundry` or `foundry-admin`
-grant start and stop the host too
-([ADR 0006](docs/adr/0006-the-lobby-starts-and-stops-the-host.md)). The Lobby
-is the interface: its `/foundry` page shows invited players the host's status,
-and a later page will offer start and stop. It runs at next.craigdevjohnson.com
-until it takes over craigdevjohnson.com from the portfolio. This repository
-owns the Foundry backend, operations, and reproducible host and service setup.
-The operating policy and backend architecture were confirmed through the design
-interview on 2026-09-08; the ADRs below record where the backend changed since.
+Craig operates the installation for up to five concurrent users. In The Lobby,
+[Foundry](https://craigdevjohnson.com/foundry) shows players the host's status
+and the join link. Only [Foundry Admin](https://craigdevjohnson.com/foundry/admin)
+offers **Start Foundry** and **Stop Foundry**. See
+[who can use each page](CONTEXT.md#operator).
+
+This repository owns the Foundry backend, operations, and reproducible host
+and service setup. The design interview on 2026-09-08 established the
+operating policy and backend architecture. The ADRs below record later changes.
 
 ## Agreed first-release scope
 
@@ -74,13 +72,14 @@ workloads account on 2026-09-29 instead of adopting the old one
 ([move record](docs/operations.md#move-record)): `foundry.service` runs Foundry
 and starts with the host, `certbot-renew.timer` is enabled and a
 `certbot renew --dry-run` passed, and a restore from a snapshot was tested.
-The first real certificate renewal, a start and stop cycle through Host
-control, and the game check ran on 2026-10-27, recorded on
-[#25](https://github.com/CraigDevJohnson/foundry/issues/25);
-`scripts/live-checks.py` repeats those checks from Craig's computer
-([certificate renewal](docs/operations.md#certificate-renewal)). Players
-open `https://foundry.craigdevjohnson.com` with no port: nginx on the host
-answers 443 and hands requests to Foundry on 30000, which the security group
+[#25](https://github.com/CraigDevJohnson/foundry/issues/25) records the
+first certificate renewal, a start and stop cycle through Host control, and
+the game check on 2026-10-27.
+[`scripts/live-checks.py`](scripts/live-checks.py) documents those one-off
+checks. For current checks, see [certificate renewal](docs/operations.md#certificate-renewal).
+
+Players open `https://foundry.craigdevjohnson.com` with no port. On the host,
+nginx answers 443 and hands requests to Foundry on 30000, which the security group
 no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-the-host.md),
 [the reverse proxy](docs/operations.md#the-reverse-proxy)).
 
@@ -125,10 +124,10 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
 - [Backend architecture](docs/adr/0003-serverless-management-backend.md) records
   the Go Lambda controller direction; its notes mark the parts later replaced
   (recovery storage, invocation, and The Lobby's start and stop).
-- [Status API](docs/status-api.md) documents the controller's HTTP interface:
-  `GET /server`, which The Lobby's site serves at `/api/foundry/server` for its
-  `/foundry` page, and `POST /server/start` and `POST /server/stop` for its
-  Members with Foundry access ([ADR 0006](docs/adr/0006-the-lobby-starts-and-stops-the-host.md)).
+- [Status API](docs/status-api.md) covers `GET /server`, which The Lobby
+  serves at `/api/foundry/server` for the player page. Foundry Admin uses
+  `POST /server/start` and `POST /server/stop` to manage the host
+  ([ADR 0006](docs/adr/0006-the-lobby-starts-and-stops-the-host.md)).
 
 ## Development
 
