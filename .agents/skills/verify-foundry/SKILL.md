@@ -207,10 +207,15 @@ A run proves the controller's own behavior. These parts come from the stand-ins 
 
 ## Not covered
 
+The controller stand-in records a stop request without running the shutdown
+script. To test that script offline, run `python3 -m unittest tests.test_shutdown_script -v`
+as a non-root user with Bash 4 or newer. The tests use a synthetic process
+tree and stand-ins for host commands.
+
 These need a live system. Say so; do not claim them from a run.
 
 - AWS itself: the roles' permissions, the `AWS_IAM` Function URL, the site's signing, the Lambda timeout, the log group and the alarms.
-- The host: the `foundry-stop` and `foundry-shutdown` documents and their scripts, Foundry's shutdown, the reverse proxy, certificate renewal.
+- Running `foundry-stop` or `foundry-shutdown` through Systems Manager, stopping Foundry on the host, the reverse proxy, and certificate renewal.
 - `task run`, `task host:status`, `task host:start`, `task host:stop`, `task host:proxy`, the Host control workflow and `scripts/live-checks.py`: all of them reach AWS or the real host.
 - The Lobby's site, its `/foundry` page, sign-in and Member grants.
 - `foundry-host start`, `stop`, `restart`, `status`, `renew` and `preflight`, and `host/recovery.py capture`: they need root on the host with systemd.

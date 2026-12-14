@@ -4,7 +4,11 @@
 # exits non-zero, and host:stop then leaves the instance running.
 set -u
 
-script=/foundry/stop_foundry.sh
+root=
+if (( EUID != 0 )); then
+  root=${FOUNDRY_TEST_ROOT:-}
+fi
+script="$root/foundry/stop_foundry.sh"
 if [ ! -f "$script" ]; then
   echo "$script is missing; leaving Foundry and the host running" >&2
   exit 1
@@ -31,8 +35,8 @@ fi
 # inspected.
 foundry_writers() {
   local dir pid stat fields state flags started cwd exe cmdline
-  for dir in /proc/[0-9]*; do
-    pid=${dir#/proc/}
+  for dir in "$root/proc"/[0-9]*; do
+    pid=${dir##*/}
     [ "$pid" = "$$" ] || [ "$pid" = "$BASHPID" ] && continue
     # Zombies have exited and kernel threads (PF_KTHREAD) can't write files.
     if ! stat=$(cat "$dir/stat" 2>/dev/null); then
