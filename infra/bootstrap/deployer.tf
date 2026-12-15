@@ -36,10 +36,10 @@ locals {
   controller_role_arns = [
     for name in values(local.controller_role_names) : "arn:aws:iam::${local.account}:role/${name}"
   ]
-  bounded_roles = concat(local.controller_role_arns, [
-    "arn:aws:iam::${local.account}:role/${local.host_control_role_name}",
-  ])
-  foundry_roles = "arn:aws:iam::${local.account}:role/foundry-*"
+  host_control_role_arn = "arn:aws:iam::${local.account}:role/${local.host_control_role_name}"
+  bounded_roles         = concat(local.controller_role_arns, [local.host_control_role_arn])
+  backup_snapshots      = "arn:aws:ec2:${local.region}::snapshot/*"
+  foundry_roles         = "arn:aws:iam::${local.account}:role/foundry-*"
 
   functions = [
     "arn:aws:lambda:${local.region}:${local.account}:function:foundry-*-controller",
@@ -141,10 +141,8 @@ data "aws_iam_openid_connect_provider" "github" {
 }
 
 # ---------------------------------------------------------------------------
-# The most the controllers and the Host control role may ever do, whatever
-# inline policy a deploy gives them: what the controllers and the Host control role need, on hosts tagged
-# project=foundry and Foundry's own documents and log groups. Nothing here
-# reads a parameter, decrypts, or changes IAM.
+# The controllers share this boundary. Keep snapshot grants conditional on
+# the Host control role even if a future deploy broadens an inline policy.
 
 data "aws_iam_policy_document" "boundary" {
   statement {
@@ -162,6 +160,93 @@ data "aws_iam_policy_document" "boundary" {
       "ssm:GetCommandInvocation",
     ]
     resources = ["*"]
+  }
+
+  statement {
+    sid       = "ReadBackupPair"
+    actions   = ["ec2:DescribeVolumes", "ec2:DescribeSnapshots"]
+    resources = ["*"]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.host_control_role_arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [local.region]
+    }
+  }
+
+  statement {
+    sid     = "SnapshotFoundrySources"
+    actions = ["ec2:CreateSnapshots"]
+    resources = [
+      "arn:aws:ec2:${local.region}:${local.account}:instance/*",
+      "arn:aws:ec2:${local.region}:${local.account}:volume/*",
+    ]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.host_control_role_arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/project"
+      values   = ["foundry"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/Name"
+      values   = ["foundry", "foundry-root", "foundry-data"]
+    }
+  }
+
+  statement {
+    sid       = "CreateBackupPair"
+    actions   = ["ec2:CreateSnapshots"]
+    resources = [local.backup_snapshots]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.host_control_role_arn]
+    }
+
+    condition {
+      test     = "StringLike"
+      variable = "aws:RequestTag/foundry-request"
+      values   = ["?*"]
+    }
+  }
+
+  statement {
+    sid       = "TagBackupOnCreate"
+    actions   = ["ec2:CreateTags"]
+    resources = [local.backup_snapshots]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.host_control_role_arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:CreateAction"
+      values   = ["CreateSnapshots"]
+    }
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "aws:TagKeys"
+      values   = ["Name", "project", "foundry-request"]
+    }
   }
 
   statement {
