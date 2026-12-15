@@ -26,7 +26,7 @@ Run these before you push. CI runs the same ones.
 |---|---|
 | Go code (`cmd/`, `internal/`) | `task ci` (formatting, vet, race tests, the Lambda build and govulncheck) |
 | OpenTofu (`infra/`) | `tofu fmt -check -recursive infra`, then `init -backend=false -input=false -lockfile=readonly`, `validate` and `test` in `infra` and `infra/bootstrap` |
-| Host tooling and the deploy script (`host/`, `scripts/`, `tests/`) | `python3 -m unittest discover -s tests -v` |
+| Host template, host and operator scripts, or tests (`host/`, `infra/templates/`, `scripts/`, `tests/`) | `python3 -m unittest discover -s tests -v` and the [rendered host checks](docs/host-contract.md#check-a-change-offline) |
 | Workflows (`.github/`) | The Security workflow runs Gitleaks, actionlint and zizmor |
 
 Use Go 1.27.5 or newer, [Task](https://taskfile.dev) 3.x and the [project-pinned OpenTofu CLI](infra/README.md#commands).

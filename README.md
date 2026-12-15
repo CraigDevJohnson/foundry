@@ -92,16 +92,11 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
   restores, the license and the move record.
 - [Hosting baseline](docs/hosting-baseline.md) is historical: the old
   management-account host and related management tools as found in discovery.
-- [Host lifecycle contract](docs/host-contract.md) defines the pinned inputs,
-  filesystem paths, fixed commands, and offline checks for issue #5. The
-  workloads host follows it only for its `foundry.service` template, which
-  [infra/host.tf](infra/host.tf) edits.
-- [Local recovery sets](docs/local-recovery-sets.md) describes the fixture-tested capture,
-  integrity verification and isolated materialization tools. They are offline
-  only: Data Lifecycle Manager snapshots replaced the cloud recovery sets they
-  were built for.
-- [Host adoption and rollback](docs/host-adoption.md) is historical: the
-  adoption procedure for the old host, replaced by the move to workloads.
+- [What runs on the host](docs/host-contract.md) traces the service,
+  certificate renewal and shutdown commands from OpenTofu to the host.
+- [Local recovery sets](docs/local-recovery-sets.md) and
+  [host adoption](docs/host-adoption.md) record earlier plans. For recovery,
+  see [Restore from a snapshot](docs/operations.md#restore-from-a-snapshot).
 - [First-release specification](https://github.com/CraigDevJohnson/foundry/issues/2)
   records the original scope, acceptance checks, and adoption prerequisites. It
   closed on 2026-10-16; [#25](https://github.com/CraigDevJohnson/foundry/issues/25)
@@ -141,13 +136,10 @@ Minor and patch updates merge on their own once the required checks pass
 updates of a 0.x dependency, and every GitHub Actions update wait for Craig's
 review.
 
-Run `python3 -m unittest discover -s tests -v` for the offline host contract
-suite. The Host contract workflow also parses the systemd templates without
-starting services. The host tooling uses only the Python standard library.
-
-The example manifest intentionally has unresolved host-specific pins. Read the
-host contract before rendering a private installation tree. Rendering never
-installs files or contacts the host.
+Run `python3 -m unittest discover -s tests -v` for the offline host and
+operator checks. [Host contract](.github/workflows/host.yml) also checks
+the service, timer override and scripts that OpenTofu renders for EC2 and
+Systems Manager. See [Check a change offline](docs/host-contract.md#check-a-change-offline).
 
 The controller is a Go HTTP server that reports the host's status to The
 Lobby, and starts and stops the host for it. On Lambda it serves the site
@@ -156,10 +148,9 @@ through an `AWS_IAM` Function URL, one function per Lobby site environment
 [ADR 0006](docs/adr/0006-the-lobby-starts-and-stops-the-host.md),
 [infra/controller.tf](infra/controller.tf)); `task run` serves it on your
 computer with your AWS credentials. It reads EC2, the Systems Manager agent,
-Foundry's join page and the stop recorded on the host. Local recovery-set
-capture/validation/materialization is available for offline testing. Backups
-are the Data Lifecycle Manager snapshots ([infra](infra/README.md)); End
-session takes no backup of its own ([#7](https://github.com/CraigDevJohnson/foundry/issues/7)).
+Foundry's join page and the stop recorded on the host. Data Lifecycle
+Manager [takes scheduled snapshots](infra/README.md). End session takes
+no backup of its own ([#7](https://github.com/CraigDevJohnson/foundry/issues/7)).
 
 Use Go 1.27.5 or newer and [Task](https://taskfile.dev) 3.x, and run `task ci`
 for formatting, vet, race-enabled tests, a Linux ARM64 Lambda build, and

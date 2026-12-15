@@ -1,14 +1,11 @@
 ---
 name: verify-foundry
-description: "Prove a change to Foundry's controller or host tooling in the running program. Builds the controller from this checkout and starts it on a local port and on a stand-in Lambda runtime, against local stand-ins for EC2, Systems Manager and Foundry's join page. Drives GET /server, POST /server/start and POST /server/stop the way an operator's curl and The Lobby's Function URL do, drives host/render.py and host/recovery.py, and keeps the evidence in .verify/. Use it after changing cmd/, internal/ or host/, or when asked to show the controller or the host tooling working. Needs no AWS credentials and never reaches AWS or the real host."
+description: "Prove changes to Foundry's controller on the local port and a stand-in Lambda runtime. Exercise status, start and stop against local stand-ins for EC2, Systems Manager and the join page. Use after changing cmd/lambda or internal/, or to verify the controller offline. Keep evidence in .verify/. No AWS credentials needed."
 ---
 
 # Verify Foundry
 
-This skill runs Foundry's management plane on this computer, drives it the way its users do, and keeps the proof. It covers two surfaces:
-
-- **The controller** (the main one): the Go program in `cmd/lambda` that reports the host's status and starts and stops it. `docs/status-api.md` is its contract. A run starts it twice from one build: on a local port, as `task run` serves it, and on a stand-in Lambda runtime, as the Function URL serves it to The Lobby's site.
-- **The host tooling**: `host/render.py` and `host/recovery.py`, which are short commands, not servers.
+Build the controller from this checkout and drive it through both entry points. A local port serves the same routes as `task run`. A stand-in Lambda runtime takes Function URL events like the ones The Lobby sends. See the [status API](../../../docs/status-api.md) for the contract.
 
 Nothing here uses AWS credentials or reaches AWS, GitHub, The Lobby or the real host. `task run` does, with your own credentials. Do not use `task run` to verify, and never send a request to `http://127.0.0.1:8083`, where it listens.
 
@@ -136,15 +133,16 @@ control-foundry expect --label "stop-sent after" --state stopping --checks stop=
 
 `--calls`, `--log` and `--never-logged` count what your `request` and `invoke` commands caused. They leave out the reads control-foundry makes for itself: doctor's, and the `GET /server` behind `--state`, `--checks`, `--status` and `--code`. So a check can't pass on its own read.
 
-The host tooling is driven with `fixture`, `cli` and `tree`:
+To check a command such as curl, reset the stand-in host and use `cli` from the repository root.
 
 ```sh
-control-foundry fixture render-checkout
-control-foundry cli --label render-tree --expect-exit 0 'python3 "$VF_SCRATCH/render/checkout/host/render.py" --manifest "$VF_SCRATCH/render/manifest.json" --output "$VF_SCRATCH/render/out"'
-control-foundry tree '$VF_SCRATCH/render/out' --label render-tree --expect etc/foundry/host.json=0600 --expect-files 8
+control-foundry world reset
+control-foundry cli --label local-curl --expect-exit 0 --expect-stdout '"state":"stopped"' 'curl -sS "$VF_URL/server"'
 ```
 
-`cli` runs one shell command from the repository root and records the command, its exit status, stdout and stderr. Keep the single quotes, so that the helper's shell fills in the variables: `$VF_SCRATCH` (the run's scratch folder), `$VF_EVIDENCE`, `$VF_URL` (the local port's address), `$VF_CONTROLLER` (the built controller), `$VF_REPO` and `$VF_RUN`. `--expect-exit`, `--expect-stdout` and `--expect-stderr` turn it into a check; without them it exits with the command's own status. The command gets `PATH`, `HOME`, the locale and a few settings like them from your environment, and nothing else: no token or key in your environment reaches the command or the evidence. It gets stand-in AWS credentials and the stand-in as its only proxy, like the controllers. `fixture` makes the inputs the host tooling needs, and `tree` records the files, modes and digests in a directory. `tree` too only shows what it finds, and exits 0, until it is told what that must be: `--expect PATH=MODE`, `--expect-files-mode` (every other file), `--expect-dirs-mode`, `--expect-dir`, `--expect-link LINK=TARGET` and `--expect-files COUNT`.
+Keep the single quotes so the helper's shell fills in `$VF_URL` (the local port), `$VF_CONTROLLER` (the built controller), `$VF_SCRATCH`, `$VF_EVIDENCE`, `$VF_REPO` and `$VF_RUN`. The command gets a limited environment with stand-in AWS credentials and the stand-in proxy.
+
+`cli` records the command, its exit status, stdout and stderr. Set `--expect-exit`, `--expect-stdout` or `--expect-stderr` to check the result. Without expectations, `cli` returns the command's exit status.
 
 The recipes are in `features/`. Read [features/README.md](features/README.md) first, then the file for the feature you changed. `control-foundry --help` and `control-foundry COMMAND --help` list every option.
 
@@ -152,7 +150,7 @@ The recipes are in `features/`. Read [features/README.md](features/README.md) fi
 
 Evidence goes to `.verify/<run id>/` at the repository root. Git ignores that folder. Never commit it.
 
-Every `launch`, `doctor`, `world` change, `request`, `invoke`, `expect`, `cli`, `fixture` and `tree` writes a numbered file under `.verify/<run id>/steps/` as it happens, and prints the same text. A `request` or `invoke` step holds the request, the answer, the controller's log lines for it, every AWS call the controller made and every request it sent to the join page. Put the sub-feature's ID in `--label`: it names the step's file and its row in the summary. When the driving is done:
+Every `launch`, `doctor`, `world` change, `request`, `invoke`, `expect` and `cli` writes a numbered file under `.verify/<run id>/steps/` as it happens, and prints the same text. A `request` or `invoke` step holds the request, the answer, the controller's log lines for it, every AWS call the controller made and every request it sent to the join page. Put the sub-feature's ID in `--label`: it names the step's file and its row in the summary. When the driving is done:
 
 ```sh
 control-foundry evidence
@@ -203,14 +201,14 @@ A run proves the controller's own behavior. These parts come from the stand-ins 
 - Some answers that the controller guards against can't be made here: EC2's answer with no instance, two, another one, one with no state or with a state the controller does not know, or with more pages; and Systems Manager's agent record for another instance, two of them, one with more pages or one in a state the controller does not know. `internal/status/status_test.go` covers them.
 - There is no Function URL in front of the controller on Lambda, so no `AWS_IAM` check and no signature: the caller is whatever `--caller` says, and an unsigned request is not refused.
 - Time passes only when you say so (`--launched-ago`, `--requested-ago`).
-- The host tooling runs on synthetic pins and files from the repo's own tests.
 
 ## Not covered
 
 The controller stand-in records a stop request without running the shutdown
 script. To test that script offline, run `python3 -m unittest tests.test_shutdown_script -v`
 as a non-root user with Bash 4 or newer. The tests use a synthetic process
-tree and stand-ins for host commands.
+tree and stand-ins for host commands. For the rendered service, renewal
+override and control scripts, follow the [offline host checks](../../../docs/host-contract.md#check-a-change-offline).
 
 These need a live system. Say so; do not claim them from a run.
 
@@ -218,7 +216,6 @@ These need a live system. Say so; do not claim them from a run.
 - Running `foundry-stop` or `foundry-shutdown` through Systems Manager, stopping Foundry on the host, the reverse proxy, and certificate renewal.
 - `task run`, `task host:status`, `task host:start`, `task host:stop`, `task host:proxy`, the Host control workflow and `scripts/live-checks.py`: all of them reach AWS or the real host.
 - The Lobby's site, its `/foundry` page, sign-in and Member grants.
-- `foundry-host start`, `stop`, `restart`, `status`, `renew` and `preflight`, and `host/recovery.py capture`: they need root on the host with systemd.
 - `scripts/deploy.sh`, the Deploy workflow, `cmd/plandigest` inside a Deploy run, and any OpenTofu plan or apply.
 
 The repo's checks cover what they can of these with their own stand-ins: `task ci`, `python3 -m unittest discover -s tests -v`, and the offline OpenTofu checks in `AGENTS.md`.

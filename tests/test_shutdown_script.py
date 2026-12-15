@@ -148,7 +148,7 @@ class ShutdownScriptTests(unittest.TestCase):
         cases = (
             (('node', 'app.js', '--dataPath=/foundry/foundrydata-old'), '/tmp', '/usr/bin/node'),
             (('/bin/bash',), app, '/bin/bash'),
-            (('python3', '/usr/local/sbin/foundry-host', 'start'), app, '/usr/bin/python3'),
+            (('python3', '/usr/local/sbin/maintenance-wrapper', 'start'), app, '/usr/bin/python3'),
         )
         self.check_writers(cases)
 

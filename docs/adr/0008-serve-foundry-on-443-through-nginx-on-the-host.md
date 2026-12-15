@@ -78,7 +78,6 @@ Foundry's shutdown script still watches port 30000, where Foundry listens as
 before. nginx keeps running when Foundry is stopped and answers 502 then,
 which the controller reads as not responding, as it did a refused connection.
 
-The offline host contract ([docs/host-contract.md](../host-contract.md)) still
-describes Foundry serving TLS itself on 30000. It is the old host's contract
-and the workloads host follows only its unit template, so it is left as
-history.
+The [original offline contract](https://github.com/CraigDevJohnson/foundry/blob/7124214512f17f3df002a7fa89343dbaf353e60e/docs/host-contract.md)
+described Foundry serving TLS itself on 30000. The workloads host retained
+only its [service template](../../host/templates/foundry.service).

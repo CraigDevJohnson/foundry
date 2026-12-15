@@ -6,6 +6,10 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- [Host contract](docs/host-contract.md) now checks the rendered Foundry
+  service, renewal timer override and host scripts. The unused offline
+  lifecycle and recovery tools have been removed. [Snapshot restores](docs/operations.md#restore-from-a-snapshot)
+  are unchanged (refs #73).
 - The controller now uses AWS's Function URL event types. This removes
   the archived API Gateway adapter and nine indirect dependencies (refs #79).
 - [Diagnose](docs/operations.md#diagnose-the-host) in Host control reports
