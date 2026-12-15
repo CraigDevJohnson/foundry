@@ -1,8 +1,5 @@
 name: Host control
 
-# Starts, stops or checks the Foundry host by running the Taskfile's host
-# tasks with the foundry-host-control-ci role (infra/bootstrap/roles.tf,
-# its permissions in infra/ci.tf).
 # Stop is End session. It takes no backup of its own; the next scheduled
 # snapshot holds the finished session.
 # Proxy runs the foundry-proxy-setup document on the host (ADR 0008): it
@@ -16,10 +13,10 @@ on:
       action:
         description: What to do with the host
         type: choice
-        options: [status, diagnose, start, stop, proxy]
+        options: [status, diagnose, start, stop, proxy, patch]
         default: status
       nobody_playing:
-        description: For stop and proxy, confirm that nobody is playing or preparing
+        description: For stop, proxy and patch, confirm that nobody is playing or preparing
         type: boolean
         default: false
 
@@ -40,7 +37,7 @@ jobs:
   host:
     name: Host ${{ inputs.action }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.action == 'patch' && 60 || 30 }}
     # The role's trust policy accepts only jobs in this environment.
     environment: foundry-host
     permissions:
@@ -48,9 +45,9 @@ jobs:
       id-token: write # assume the host control role through GitHub OIDC
     steps:
       - name: Require confirmation before stopping or restarting Foundry
-        if: (inputs.action == 'stop' || inputs.action == 'proxy') && !inputs.nobody_playing
+        if: (inputs.action == 'stop' || inputs.action == 'proxy' || inputs.action == 'patch') && !inputs.nobody_playing
         run: |
-          echo "::error::Stopping, or restarting Foundry for the proxy, disconnects everyone. Run again with 'nobody playing' checked."
+          echo "::error::Confirm that nobody is playing or preparing. Run again with 'nobody playing' checked."
           exit 1
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,4 +69,9 @@ jobs:
       - name: Run host task
         env:
           ACTION: ${{ inputs.action }}
-        run: task "host:$ACTION"
+        run: |
+          if [[ "$ACTION" == patch ]]; then
+            task host:patch -- --nobody-playing
+          else
+            task "host:$ACTION"
+          fi

@@ -13,6 +13,18 @@ variable "ami_id" {
   }
 }
 
+variable "host_os_release" {
+  description = "Reviewed Amazon Linux 2023 repository release for the manual foundry-patch command."
+  type        = string
+  nullable    = false
+  default     = "2023.12.20261211"
+
+  validation {
+    condition     = can(regex("^2023\\.[0-9]+\\.[0-9]{8}$", var.host_os_release))
+    error_message = "Pin a numbered Amazon Linux 2023 release in the form 2023.N.YYYYMMDD."
+  }
+}
+
 # Relative to infra/, the working directory of `tofu -chdir=infra`. Run
 # `task build` before a plan; a plan without the zip fails.
 variable "controller_package_path" {

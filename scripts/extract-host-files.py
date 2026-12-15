@@ -14,7 +14,7 @@ def host_plan(events):
             plan = event["test_plan"]
     if plan is None:
         sys.exit("Missing host_instance_settings plan")
-    return {r["address"]: r["change"]["after"] for r in plan["resource_changes"]}
+    return plan
 
 
 def command(document):
@@ -41,7 +41,8 @@ def heredoc(script, writer, tag):
     return body
 
 
-def extract(root, resources):
+def extract(root, plan):
+    resources = {r["address"]: r["change"]["after"] for r in plan["resource_changes"]}
     user_data = resources["aws_instance.host"]["user_data"]
     (root / "user-data").write_text(user_data)
     units = root / "etc/systemd/system"
@@ -58,6 +59,9 @@ def extract(root, resources):
     proxy = command(resources["aws_ssm_document.proxy_setup"])
     (root / "stop.sh").write_text(stop)
     (root / "proxy.sh").write_text(proxy)
+    (root / "host-os-release").write_text(plan["variables"]["host_os_release"]["value"])
+    (root / "patch.sh").write_text(command(resources["aws_ssm_document.patch"]))
+    (root / "standalone-shutdown.sh").write_text(command(resources["aws_ssm_document.shutdown"]))
     shutdown = heredoc(stop, 'if ! cat >"$shutdown"', "FOUNDRY_SHUTDOWN_SCRIPT")
     (root / "shutdown.sh").write_text(shutdown)
     for name, tag in [

@@ -16,6 +16,13 @@ and schedules power-off only after it succeeds. Both paths leave the host
 running if a writer remains. See [Start and stop](operations.md#start-and-stop)
 for how to handle a blocked stop.
 
+The manual [OS patch](operations.md#patch-amazon-linux) takes a snapshot
+pair while the host is stopped. Its `foundry-patch` command shares the
+stop lock with both shutdown paths. A stop from Host control also records
+its request under `/run` so a patch cannot start while EC2 is stopping
+the instance. Boot clears that marker. A failed shutdown check leaves
+the host on without changing packages.
+
 ## Check a change offline
 
 Run `python3 -m unittest discover -s tests -v` from the repository root.
@@ -29,8 +36,10 @@ the `host_instance_settings` plan from the [mocked tests](../infra/tests/foundry
 
 - `bash -n` checks EC2 user data. `systemd-analyze verify` checks the
   service and the renewal timer override extracted from that script.
-- The stop and proxy commands from Systems Manager and the three shell
-  scripts embedded in them must pass both `bash -n` and ShellCheck.
+- The stop, proxy and patch commands from Systems Manager and their
+  embedded shell scripts must pass both `bash -n` and ShellCheck.
+  The [patch checks](../tests/check_patch_script.py) run the rendered
+  command with stand-ins for package, service and power operations.
 
 The checks never start services or send commands to the host.
 The [original offline contract](https://github.com/CraigDevJohnson/foundry/blob/7124214512f17f3df002a7fa89343dbaf353e60e/docs/host-contract.md)

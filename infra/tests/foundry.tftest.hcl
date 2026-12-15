@@ -433,9 +433,47 @@ run "host_control_role_is_least_privilege" {
   assert {
     condition = alltrue([
       for s in data.aws_iam_policy_document.host_control.statement :
-      s.resources == toset(["*"]) ? s.actions == toset(["ec2:DescribeInstances"]) || s.actions == toset(["ssm:GetCommandInvocation"]) : true
+      !contains(s.resources, "*") || s.actions == toset(["ssm:GetCommandInvocation"]) || (
+        s.actions == toset(["ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:DescribeSnapshots"]) &&
+        anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "aws:RequestedRegion" && toset(c.values) == toset(["us-west-2"])])
+      )
     ])
     error_message = "Only the read actions without resource-level permissions may use a * resource."
+  }
+
+  assert {
+    condition = toset(flatten([for s in data.aws_iam_policy_document.host_control.statement : tolist(s.actions)])) == toset([
+      "ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:DescribeSnapshots", "ec2:StartInstances", "ec2:StopInstances",
+      "ec2:CreateSnapshots", "ec2:CreateTags", "ssm:SendCommand", "ssm:GetCommandInvocation",
+    ])
+    error_message = "Host control needs only power, snapshot pair, and fixed command access. It cannot delete or share backups."
+  }
+
+  assert {
+    condition = toset(flatten([
+      for s in data.aws_iam_policy_document.host_control.statement : tolist(s.resources) if contains(s.actions, "ec2:CreateSnapshots")
+      ])) == toset([
+      aws_instance.host.arn,
+      "arn:aws:ec2:us-west-2:793680745829:volume/${aws_instance.host.root_block_device[0].volume_id}",
+      "arn:aws:ec2:us-west-2:793680745829:volume/${aws_ebs_volume.data.id}",
+      "arn:aws:ec2:us-west-2::snapshot/*",
+    ])
+    error_message = "Back up only the current Foundry instance, its root and data volumes, to snapshots in us-west-2."
+  }
+
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.host_control.statement :
+      (!contains(s.actions, "ec2:CreateSnapshots") || !contains(s.resources, "arn:aws:ec2:us-west-2::snapshot/*") ||
+      anytrue([for c in s.condition : c.test == "StringLike" && c.variable == "aws:RequestTag/foundry-request" && toset(c.values) == toset(["?*"])])) &&
+      (!contains(s.actions, "ec2:CreateTags") || (
+        s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"]) &&
+        anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "ec2:CreateAction" && toset(c.values) == toset(["CreateSnapshots"])]) &&
+        anytrue([for c in s.condition : c.test == "Null" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["false"])]) &&
+        anytrue([for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["Name", "project", "foundry-request"])])
+      ))
+    ])
+    error_message = "Snapshot creation needs the request ID. Tagging requires a nonempty list of permitted keys during CreateSnapshots."
   }
 
   assert {
@@ -447,13 +485,14 @@ run "host_control_role_is_least_privilege" {
       "arn:aws:ssm:us-west-2:793680745829:document/foundry-shutdown",
       "arn:aws:ssm:us-west-2:793680745829:document/foundry-proxy-setup",
       "arn:aws:ssm:us-west-2:793680745829:document/foundry-diagnose",
+      "arn:aws:ssm:us-west-2:793680745829:document/foundry-patch",
     ])
-    error_message = "Host control may send only shutdown, proxy setup and diagnose to the Foundry instance."
+    error_message = "Host control may send only shutdown, proxy setup, diagnose and patch to the Foundry instance."
   }
 
   assert {
     condition = alltrue([
-      for d in [aws_ssm_document.shutdown, aws_ssm_document.proxy_setup, aws_ssm_document.diagnose] :
+      for d in [aws_ssm_document.shutdown, aws_ssm_document.proxy_setup, aws_ssm_document.diagnose, aws_ssm_document.patch] :
       d.document_type == "Command" && !strcontains(d.content, "\"parameters\"")
     ])
     error_message = "All Host control documents must be Command documents with no parameters."
@@ -490,6 +529,38 @@ run "host_control_role_is_least_privilege" {
       ])
     )
     error_message = "foundry-proxy-setup must install the proxy scripts from this commit, including the options helper before setup, run the setup, set Foundry's proxy options (restarting it only on a change), test the renewal and check /join through nginx on the host, within 900 seconds."
+  }
+}
+
+run "patch_rejects_a_moving_release" {
+  command = plan
+  variables {
+    host_os_release = "latest"
+  }
+  expect_failures = [var.host_os_release]
+}
+
+run "patch_uses_the_reviewed_release_and_shutdown" {
+  command = plan
+  variables {
+    host_os_release = "2023.12.20260928"
+  }
+
+  assert {
+    condition = (
+      aws_ssm_document.patch.name == "foundry-patch" &&
+      length(jsondecode(aws_ssm_document.patch.content).mainSteps) == 1 &&
+      jsondecode(aws_ssm_document.patch.content).mainSteps[0].action == "aws:runShellScript" &&
+      jsondecode(aws_ssm_document.patch.content).mainSteps[0].inputs.timeoutSeconds == "1200" &&
+      jsondecode(aws_ssm_document.patch.content).mainSteps[0].inputs.runCommand == [
+        templatefile("templates/foundry-patch.sh.tftpl", {
+          host_os_release = "2023.12.20260928"
+          shutdown_script = file("templates/foundry-shutdown.sh")
+          power_off       = file("templates/foundry-power-off.sh")
+        })
+      ]
+    )
+    error_message = "The single patch command must embed the reviewed release, shutdown checks and delayed power-off."
   }
 }
 
@@ -927,7 +998,8 @@ run "stop_document_shuts_foundry_down_then_powers_off" {
   assert {
     condition = (
       strcontains(file("templates/foundry-power-off.sh"), "shutdown --poweroff +1") &&
-      jsondecode(aws_ssm_document.shutdown.content).mainSteps[0].inputs.runCommand == [file("templates/foundry-shutdown.sh")]
+      strcontains(one(jsondecode(aws_ssm_document.shutdown.content).mainSteps[0].inputs.runCommand), file("templates/foundry-shutdown.sh")) &&
+      !strcontains(aws_ssm_document.shutdown.content, "shutdown --poweroff")
     )
     error_message = "The power-off waits a minute, and foundry-shutdown, which task host:stop runs, never powers the host off."
   }

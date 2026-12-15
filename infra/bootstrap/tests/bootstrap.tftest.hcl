@@ -461,6 +461,7 @@ run "boundary_keeps_roles_to_foundry" {
         for a in s.actions : contains([
           "logs:CreateLogStream", "logs:PutLogEvents",
           "ec2:DescribeInstances", "ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation",
+          "ec2:DescribeVolumes", "ec2:DescribeSnapshots", "ec2:CreateSnapshots",
           "ec2:StartInstances", "ec2:StopInstances", "ssm:SendCommand", "ec2:CreateTags",
         ], a)
       ]
@@ -471,7 +472,11 @@ run "boundary_keeps_roles_to_foundry" {
   assert {
     condition = alltrue([
       for s in data.aws_iam_policy_document.boundary.statement :
-      s.resources != toset(["*"]) || s.actions == toset(["ec2:DescribeInstances", "ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation"])
+      !contains(s.resources, "*") ||
+      s.actions == toset(["ec2:DescribeInstances", "ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation"]) || (
+        s.actions == toset(["ec2:DescribeVolumes", "ec2:DescribeSnapshots"]) &&
+        anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "aws:RequestedRegion" && toset(c.values) == toset(["us-west-2"])])
+      )
     ])
     error_message = "Only the reads without resource-level permissions may use a * resource."
   }
@@ -480,6 +485,7 @@ run "boundary_keeps_roles_to_foundry" {
     condition = alltrue([
       for s in data.aws_iam_policy_document.boundary.statement :
       length(setintersection(s.actions, toset(["ec2:StartInstances", "ec2:StopInstances", "ec2:CreateTags"]))) == 0 ||
+      (s.actions == toset(["ec2:CreateTags"]) && s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"])) ||
       anytrue([for c in s.condition : c.variable == "aws:ResourceTag/project" && toset(c.values) == toset(["foundry"])])
     ])
     error_message = "Starting, stopping and tagging need a host tagged project=foundry."
@@ -498,11 +504,54 @@ run "boundary_keeps_roles_to_foundry" {
   assert {
     condition = alltrue([
       for s in data.aws_iam_policy_document.boundary.statement :
-      !contains(tolist(s.actions), "ec2:CreateTags") || anytrue([
+      !contains(tolist(s.actions), "ec2:CreateTags") || s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"]) || anytrue([
         for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" &&
         toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested"])
       ])
     ])
-    error_message = "Tagging is only the controller's two stop tags."
+    error_message = "Instance tagging is limited to the controller's two stop tags."
+  }
+}
+
+run "only_host_control_can_back_up_foundry" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.boundary.statement :
+      anytrue([for c in s.condition : c.test == "ArnEquals" && c.variable == "aws:PrincipalArn" &&
+        toset(c.values) == toset(["arn:aws:iam::793680745829:role/foundry-host-control-ci"])
+      ])
+      if length(setintersection(s.actions, toset(["ec2:DescribeVolumes", "ec2:DescribeSnapshots", "ec2:CreateSnapshots"]))) > 0 ||
+      (contains(s.actions, "ec2:CreateTags") && contains(s.resources, "arn:aws:ec2:us-west-2::snapshot/*"))
+    ])
+    error_message = "Snapshot grants in the shared boundary must never extend to the controllers."
+  }
+
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.boundary.statement :
+      s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"]) ?
+      anytrue([for c in s.condition : c.test == "StringLike" && c.variable == "aws:RequestTag/foundry-request" && toset(c.values) == toset(["?*"])]) : (
+        s.resources == toset(["arn:aws:ec2:us-west-2:793680745829:instance/*", "arn:aws:ec2:us-west-2:793680745829:volume/*"]) &&
+        anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "aws:ResourceTag/project" && toset(c.values) == toset(["foundry"])]) &&
+        anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "aws:ResourceTag/Name" && toset(c.values) == toset(["foundry", "foundry-root", "foundry-data"])])
+      ) if contains(s.actions, "ec2:CreateSnapshots")
+    ]) && length([for s in data.aws_iam_policy_document.boundary.statement : s if contains(s.actions, "ec2:CreateSnapshots")]) == 2
+    error_message = "Only the tagged Foundry host and volumes can be sources. A new backup needs a request ID."
+  }
+
+  assert {
+    condition = anytrue([
+      for s in data.aws_iam_policy_document.boundary.statement :
+      s.actions == toset(["ec2:DescribeVolumes", "ec2:DescribeSnapshots"]) && s.resources == toset(["*"])
+      ]) && anytrue([
+      for s in data.aws_iam_policy_document.boundary.statement :
+      s.actions == toset(["ec2:CreateTags"]) && s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"]) &&
+      anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "ec2:CreateAction" && toset(c.values) == toset(["CreateSnapshots"])]) &&
+      anytrue([for c in s.condition : c.test == "Null" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["false"])]) &&
+      anytrue([for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["Name", "project", "foundry-request"])])
+    ])
+    error_message = "Host control must be able to inspect backups and tag them only at creation with a nonempty list of permitted keys."
   }
 }

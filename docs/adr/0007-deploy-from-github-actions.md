@@ -61,9 +61,10 @@ What it may do is set by rules that hold whatever a commit to `main` says:
   `infra/bootstrap`, with their trust policies, by Craig. The deploy role
   only sets those three roles' inline policies, and only while they carry
   the `foundry-workload-boundary` permissions boundary, which it can never
-  remove. The boundary allows only what those roles need on hosts tagged
-  `project=foundry`, Foundry's own documents and log streams, and never IAM,
-  a parameter or a key. It never assumes a role.
+  remove. The boundary covers hosts tagged `project=foundry`, Foundry's
+  own documents and log streams, and the [pre-patch backup](../../infra/README.md#rolling-out-host-patching)
+  for Host control only. It grants no IAM, parameter or key access. The
+  deploy role never assumes a role.
 - **The host's role.** It may pass `foundry-host` to EC2, so it can rebuild
   the host, but never change the role: it reads Foundry's SecureStrings,
   which the boundary doesn't allow.

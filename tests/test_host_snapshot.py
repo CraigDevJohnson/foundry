@@ -35,6 +35,9 @@ def act(step):
         print(step['fail'], file=sys.stderr)
         sys.exit(step.get('status', 255))
 
+if os.path.exists(os.path.join(stub, 'inspected')):
+    world.update(world.get('after_wait', {}))
+
 command = args[:2]
 if command == ['ec2', 'describe-instances'] and '--filters' in args:
     print('\t'.join(world['find']))
@@ -56,10 +59,11 @@ elif command == ['ec2', 'create-snapshots']:
         print(step['raw'])
         sys.exit(0)
     answer({'Snapshots': step['snapshots']})
-elif command == ['ec2', 'wait']:
+elif command == ['ec2', 'wait'] and args[2] == 'snapshot-completed':
     act(world.get('wait', {}))
     sys.exit(world.get('wait', {}).get('status', 0))
 elif command == ['ec2', 'describe-snapshots']:
+    open(os.path.join(stub, 'inspected'), 'w').close()
     snapshots = world['snapshots']
     request = os.path.join(stub, 'requested.json')
     for snapshot in snapshots:
@@ -75,6 +79,31 @@ elif command == ['ec2', 'describe-snapshots']:
         snapshots = [s for s in snapshots if any(t['Key'] == 'foundry-request' and t['Value'] in f['Values']
                                                   for t in s['Tags'])]
     answer({'Snapshots': snapshots})
+elif command == ['ec2', 'start-instances']:
+    assert value('--query') == 'StartingInstances[].[InstanceId,PreviousState.Name,CurrentState.Name]'
+    assert value('--output') == 'text'
+    act(world.get('start', {}))
+    print(world.get('transition', value('--instance-ids') + '\tstopped\tpending'))
+elif command == ['ec2', 'wait'] and args[2] in ('instance-running', 'instance-stopped'):
+    act(world.get(args[2], {}))
+elif command == ['ssm', 'send-command']:
+    assert value('--document-name') == 'foundry-patch' and value('--document-version') == '$LATEST'
+    assert value('--timeout-seconds') == '120' and value('--query') == 'Command.CommandId'
+    assert not any(a.startswith('--parameters') for a in args)
+    act(world.get('send', {}))
+    print('patch-command')
+elif command == ['ssm', 'get-command-invocation']:
+    assert value('--command-id') == 'patch-command'
+    if value('--query') == 'Status':
+        print(world.get('status', 'Success'))
+    else:
+        assert value('--query') == '[StandardOutputContent, StandardErrorContent]'
+        with open(os.path.join(stub, 'calls.jsonl')) as log:
+            count = sum('StandardOutputContent' in c for c in log)
+        if count <= world.get('read_errors', 0):
+            sys.exit(1)
+        print(world.get('report', 'release_before=2023.0.20230210\nrelease_after=2023.1.20230809\n'
+                                  'packages_changed=7\nThe host powers off in a minute\n\t'))
 else:
     print('stub aws: unexpected call', args, file=sys.stderr)
     sys.exit(99)
@@ -148,6 +177,9 @@ class HostSnapshotTaskTests(unittest.TestCase):
         aws = bin_dir / 'aws'
         aws.write_text(STUB)
         aws.chmod(0o755)
+        sleep = bin_dir / 'sleep'
+        sleep.write_text('#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = 5 ]\n')
+        sleep.chmod(0o755)
         (bin_dir / 'task').symlink_to(TASK)
         (bin_dir / 'python3').symlink_to(sys.executable)
         self.world = world()
@@ -155,11 +187,13 @@ class HostSnapshotTaskTests(unittest.TestCase):
     def run_task(self, *args):
         (self.stub / 'world.json').write_text(json.dumps(self.world))
         (self.stub / 'checked-volumes').unlink(missing_ok=True)
+        (self.stub / 'inspected').unlink(missing_ok=True)
         log = self.stub / 'calls.jsonl'
         log.unlink(missing_ok=True)
         env = {
             'PATH': f'{self.stub / "bin"}:/usr/bin:/bin',
             'HOME': str(self.stub),
+            'TMPDIR': str(self.stub),
             'STUB_DIR': str(self.stub),
             'AWS_CONFIG_FILE': str(self.stub / 'no-config'),
             'AWS_SHARED_CREDENTIALS_FILE': str(self.stub / 'no-credentials'),
@@ -196,6 +230,114 @@ class HostSnapshotTaskTests(unittest.TestCase):
         command = re.search(r'task host:snapshot:inspect -- --root [^\s]+ --data [^\s]+ --request [a-f0-9]{32}', self.output)
         self.assertIsNotNone(command, self.output)
         return command.group().split()[1:]
+
+    def patch(self):
+        return self.run_task('host:patch', '--', '--nobody-playing')
+
+    def test_patch_requires_confirmation_and_rejects_a_release_before_aws(self):
+        for args in ([], ['--', '--nobody-playing', '--release', 'latest']):
+            with self.subTest(args=args):
+                self.assertNotEqual(self.run_task('host:patch', *args), 0, self.output)
+                self.assertIn('--nobody-playing', self.output)
+                self.assertEqual(self.calls, [])
+
+    def test_patch_needs_one_stopped_host(self):
+        for found, state in (([], 'stopped'), ([HOST, 'i-abc'], 'stopped'), ([HOST], 'running')):
+            with self.subTest(found=found, state=state):
+                self.world['find'] = found
+                self.world['instances']['Reservations'][0]['Instances'][0]['State']['Name'] = state
+                self.assertNotEqual(self.patch(), 0, self.output)
+                self.assertIn('describe-instances', self.ops())
+                self.assert_no_request()
+
+    def test_patch_does_not_start_without_both_completed_snapshots(self):
+        root, data = self.world['snapshots']
+        for pair in ([root], [root, dict(data, State='pending')], [root, dict(data, State='error')]):
+            with self.subTest(pair=pair):
+                self.world['snapshots'] = pair
+                self.assert_not_ready(self.patch())
+                self.assert_one_request_only()
+                self.recheck()
+
+    def test_patch_refuses_a_host_or_volume_change_during_the_snapshot_wait(self):
+        for change in ('replacement', 'start', 'swap'):
+            with self.subTest(change):
+                later = world()
+                host = later['instances']['Reservations'][0]['Instances'][0]
+                if change == 'replacement':
+                    later['find'] = ['i-abc']
+                elif change == 'start':
+                    host['State']['Name'] = 'pending'
+                else:
+                    host['BlockDeviceMappings'][1]['Ebs']['VolumeId'] = 'vol-new'
+                    later['volumes']['Volumes'][1] = volume('vol-new', 'foundry-data', '/dev/sdf')
+                self.world['after_wait'] = later
+                self.assertNotEqual(self.patch(), 0, self.output)
+                self.assert_one_request_only()
+                self.assertIn('describe-snapshots', self.ops())
+
+    def test_patch_needs_its_own_confirmed_start(self):
+        for change in ({'transition': f'{HOST}\tpending\trunning'},
+                       {'transition': f'{HOST}\tstopped\trunning'},
+                       {'transition': 'i-abc\tstopped\tpending'},
+                       {'start': {'fail': 'lost response'}},
+                       {'instance-running': {'fail': 'timed out'}}):
+            with self.subTest(change):
+                self.world = dict(world(), **change)
+                self.assertNotEqual(self.patch(), 0, self.output)
+                self.assertEqual(self.ops().count('start-instances'), 1)
+                self.assertNotIn('send-command', self.ops())
+                self.assertNotIn('stop-instances', self.ops())
+
+    def test_patch_waits_for_the_document_to_stop_the_same_host(self):
+        self.assertEqual(self.patch(), 0, self.output)
+        self.assertIn('release_before=2023.0.20230210', self.output)
+        self.assertIn('release_after=2023.1.20230809', self.output)
+        self.assertIn('packages_changed=7', self.output)
+        create, = self.creates()
+        self.assertIn(f'InstanceId={HOST},ExcludeBootVolume=false', create['args'])
+        commands = [c['args'] for c in self.calls]
+        steps = [args[2] if args[1] == 'wait' else args[1] for args in commands
+                 if args[1] not in ('describe-instances', 'describe-volumes')]
+        self.assertEqual(steps, ['create-snapshots', 'snapshot-completed', 'describe-snapshots',
+                                 'start-instances', 'instance-running', 'send-command',
+                                 'get-command-invocation', 'get-command-invocation', 'instance-stopped'])
+        for args in commands[self.ops().index('start-instances'):]:
+            flag = '--instance-id' if args[1] == 'get-command-invocation' else '--instance-ids'
+            self.assertEqual(args[args.index(flag) + 1], HOST)
+            self.assertEqual(args[args.index('--region') + 1], 'us-west-2')
+        for call in self.calls:
+            if call['args'][1] in ('create-snapshots', 'start-instances', 'send-command'):
+                self.assertEqual(call['max_attempts'], '1')
+
+    def test_patch_retries_only_the_report_read(self):
+        for change, success in (
+            ({'read_errors': 1}, True),
+            ({'read_errors': 3}, False),
+            ({'report': 'packages_changed=7'}, False),
+            ({'report': 'release_before=\nrelease_after=\npackages_changed='}, False),
+            ({'report': 'release_before=2023.0.20230210\nrelease_after=2023.1.20230809\npackages_changed='}, False),
+            ({'report': 'release_before=private\nrelease_after=2023.1.20230809\npackages_changed=1'}, False),
+        ):
+            with self.subTest(change):
+                self.world = dict(world(), **change)
+                self.assertEqual(self.patch() == 0, success, self.output)
+                self.assertEqual(self.ops().count('send-command'), 1)
+                self.assertEqual(self.ops().count('create-snapshots'), 1)
+                self.assertNotIn('stop-instances', self.ops())
+                self.assertIn('release_after=' if success else 'Could not read the patch report', self.output)
+                self.assertNotIn('release_before=private', self.output)
+
+    def test_patch_never_forces_a_stop_or_repeats_an_ambiguous_send(self):
+        for change in ({'send': {'fail': 'lost response'}}, {'status': 'Failed'},
+                       {'instance-stopped': {'fail': 'still running'}}):
+            with self.subTest(change):
+                self.world = dict(world(), **change)
+                self.assertNotEqual(self.patch(), 0, self.output)
+                self.assertEqual(self.ops().count('send-command'), 1)
+                self.assertNotIn('stop-instances', self.ops())
+                waits = [c['args'][2] for c in self.calls if c['args'][1] == 'wait']
+                self.assertEqual('instance-stopped' in waits, 'instance-stopped' in change)
 
     def test_snapshots_the_rebuilt_host_by_its_current_id_once(self):
         self.assertEqual(self.run_task('host:snapshot'), 0, self.output)

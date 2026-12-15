@@ -117,7 +117,7 @@ def inspect(region, volumes, request, expected_ids=None):
         raise SnapshotError('A snapshot did not complete. Do not use this pair for an upgrade.')
 
 
-def create(region, instance_id):
+def create(region, instance_id, recheck_stopped):
     try:
         volumes = stopped_volumes(region, instance_id)
     except SnapshotError as error:
@@ -149,6 +149,8 @@ def create(region, instance_id):
         print('Stopped waiting. Check this request again with the command above.', file=sys.stderr)
         raise
     inspect(region, volumes, request, ids)
+    if recheck_stopped and stopped_volumes(region, instance_id) != volumes:
+        raise SnapshotError('The attached volumes changed during the snapshot wait. Do not patch this host.')
 
 
 def main():
@@ -157,6 +159,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     make = commands.add_parser('create', help='snapshot the stopped host, then wait for both snapshots')
     make.add_argument('--instance-id', required=True)
+    make.add_argument('--recheck-stopped', action='store_true', help='verify the stopped host again before patching')
     check = commands.add_parser('inspect', help='read the two snapshots of one request')
     check.add_argument('--root', required=True, metavar='VOLUME')
     check.add_argument('--data', required=True, metavar='VOLUME')
@@ -164,7 +167,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == 'create':
-            create(args.region, args.instance_id)
+            create(args.region, args.instance_id, args.recheck_stopped)
         else:
             if not re.fullmatch('[a-f0-9]{32}', args.request):
                 parser.error('Use the request ID printed by task host:snapshot.')
