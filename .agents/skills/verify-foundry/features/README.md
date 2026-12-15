@@ -1,6 +1,6 @@
 # Foundry verification map
 
-This directory is the maintained source for verifying the user-facing behavior of Foundry's management plane. Read this index before driving, then use the matching feature file as the recipe.
+The recipes here cover Foundry's controller. Read this index before driving, then use the matching feature file as the recipe.
 
 ## Baseline preconditions
 
@@ -17,11 +17,11 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Start every recipe with `control-foundry world reset`. It returns the stand-in host to the baseline and starts the count that `expect --calls`, `--log` and `--never-logged` read from.
 - Treat every command as literal. Keep the quotes as written.
 - `control-foundry request` is the local port, the way an operator's curl reaches the controller. `control-foundry invoke` is Lambda, the way The Lobby's site reaches it. They are separate entry points.
-- A `request` or an `invoke` exits 0 whatever the answer, unless it carries `--expect-...` options. Every one in a recipe carries them. They check that one exchange: the answer, the AWS calls the controller made for it and the log lines it wrote for it. The command exits 1 when one does not hold. The same goes for `tree` and its `--expect...` options.
+- A `request` or an `invoke` exits 0 whatever the answer, unless it carries `--expect-...` options. Every one in a recipe carries them. They check that one exchange: the answer, the AWS calls the controller made for it and the log lines it wrote for it. The command exits 1 when one does not hold.
 - An expectation that is empty or has an empty part, names no AWS operation or check the helper knows, or is given twice where only one can hold, is refused with exit status 2: it would check nothing.
 - `control-foundry world ...` sets what EC2 and Systems Manager report. Each recipe says which real event a world change stands for.
 - `control-foundry doctor` and the read behind an `expect` are the helper's own reads. They set off no world change that waits for a call (`--after`), and `expect --calls`, `--log` and `--never-logged` leave them out.
-- Run host tooling through `control-foundry cli '...'`, in single quotes, so the helper's shell fills in `$VF_SCRATCH` and the other variables.
+- Run curl and controller configuration checks through `control-foundry cli '...'` in single quotes so the helper's shell expands `$VF_URL` and `$VF_CONTROLLER`.
 - Time rules are reached with `--launched-ago` and `--requested-ago`. Never wait for one.
 
 ## Proof and skip reporting
@@ -31,8 +31,8 @@ This directory is the maintained source for verifying the user-facing behavior o
 - An absence alone proves nothing: `SendCommand=0` and `--never-logged` are true when nothing was asked. Keep them beside the request's `--expect-status`, never instead of it.
 - Capture the user action and the resulting state, not only the last answer.
 - Controller proof is the action's step (the request, the answer, the controller's log lines and the AWS calls it made) and the `expect` step (the status read back, and what the stand-in holds).
-- Command proof is the `cli` step (the command, stdout, stderr and exit status) and, where a command writes a tree, a `tree` step that checks the files, modes and links it wrote.
-- Put the sub-feature ID in `--label` on every `request`, `invoke`, `expect`, `cli` and `tree`, such as `--label "stop-sent after"`. The label names the step's file and its row in `summary.md`.
+- For a command, keep the `cli` step with the command, stdout, stderr and exit status.
+- Put the sub-feature ID in `--label` on every `request`, `invoke`, `expect` and `cli`, such as `--label "stop-sent after"`. The label names the step's file and its row in `summary.md`.
 - Finish with `control-foundry evidence`, then `control-foundry cleanup`, and check that `.verify/<run id>/summary.md` is still there.
 - Report an unreachable path with the command you tried and the precondition that was missing.
 - Do not report an entry point as verified through the other one.
@@ -55,10 +55,8 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Start session](./start-session.md) covers `POST /server/start` on both entry points: the start, nothing to start, the refusals, a start that someone else made first, and who asked.
 - [End session](./end-session.md) covers `POST /server/stop` on both entry points: the confirmation, the stop command and its record, how the status follows it, the refusals, a missing host, and who asked.
 - [The controller on your computer](./local-listener.md) covers the local port's own guards: loopback only, the Host check, cross-origin requests, and settings that stop it before it serves.
-- [Render an installation tree](./render.md) covers `host/render.py`: the tree it writes and each case it refuses.
-- [Local recovery sets](./recovery-sets.md) covers `host/recovery.py verify` and `materialize`: a good set, the rebuilt source, and each case they refuse.
 
 ## Not mapped yet
 
 - `cmd/plandigest` and `scripts/deploy.sh` run inside a Deploy run. `go test ./cmd/plandigest` and `tests/test_deploy_script.py` cover them with their own stand-ins.
-- `foundry-host` needs root on the host with systemd. Only its help and its refusal off the host can be driven here; `tests/test_host.py` simulates the rest.
+- The Systems Manager stand-in records a stop request without executing it. Run the [offline host checks](../../../../docs/host-contract.md#check-a-change-offline) separately to test the shutdown script and the files OpenTofu renders.

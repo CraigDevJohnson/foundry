@@ -1,8 +1,8 @@
-# Host lifecycle source notes
+# Host lifecycle source notes (historical)
 
 Checked on 2026-09-15 for [issue #5](https://github.com/CraigDevJohnson/foundry/issues/5).
-These notes explain the upstream behavior behind the offline templates. They do
-not establish that the existing host has passed adoption checks.
+These notes explain the original offline design. See [what runs on the
+host](host-contract.md) for the current service and checks.
 
 ## Foundry startup and shutdown
 

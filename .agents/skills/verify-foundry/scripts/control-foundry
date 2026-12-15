@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Foundry's controller and host tooling on this computer, drive them, and keep the proof.
+"""Run Foundry's controller on this computer, drive it, and keep the proof.
 
 A run is one launch: the controller built from this checkout, started twice
 (on a local port, as `task run` serves it, and on a stand-in Lambda runtime,
@@ -14,13 +14,11 @@ GitHub or the real host.
   control-foundry invoke METHOD PATH     ask the controller on Lambda
   control-foundry expect ...             check the end state; exits 1 if it is not there
   control-foundry cli 'COMMAND'          run a shell command and record it
-  control-foundry fixture NAME           make inputs for the host tooling
-  control-foundry tree DIRECTORY         record what a directory holds
   control-foundry evidence               write the run's summary and copy its logs
   control-foundry cleanup                stop the run and remove its scratch folder
   control-foundry runs                   list this checkout's runs
 
-request, invoke and tree show what they saw and exit 0 whatever it is, unless
+request and invoke show what they saw and exit 0 whatever it is, unless
 they are given --expect... options: then they exit 1 when one does not hold. Every
 drive step is written to .verify/<run id>/ in this checkout, which cleanup
 never removes. Python standard library only, 3.9 or newer.
@@ -36,7 +34,6 @@ import re
 import secrets
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -198,29 +195,6 @@ def span(text):
     return float(match.group(1)), float(match.group(2))
 
 
-def file_mode(text):
-    """Four octal digits, as tree shows a mode."""
-    if not re.fullmatch(r'0[0-7]{3}', text):
-        raise argparse.ArgumentTypeError('write a mode as four octal digits, such as 0600')
-    return text
-
-
-def file_with_mode(text):
-    """PATH=MODE as (path, mode)."""
-    path, separator, mode = text.rpartition('=')
-    if not separator or not path:
-        raise argparse.ArgumentTypeError('write a file and its mode as PATH=0600')
-    return path, file_mode(mode)
-
-
-def link_to(text):
-    """LINK=TARGET as (link, target)."""
-    link, separator, target = text.partition('=')
-    if not separator or not link or not target:
-        raise argparse.ArgumentTypeError('write a link and what it points to as LINK=TARGET')
-    return link, target
-
-
 class Once(argparse.Action):
     """An option that can be given once: a second value would silently replace
     the first one."""
@@ -229,17 +203,6 @@ class Once(argparse.Action):
         if getattr(namespace, self.dest, None) is not None:
             parser.error('%s is given twice' % option_string)
         setattr(namespace, self.dest, values)
-
-
-class OncePerFile(argparse.Action):
-    """PATH=MODE, for as many files as there are, but once for each: a second
-    mode would silently replace the first one."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        named = getattr(namespace, self.dest, None) or {}
-        if values[0] in named:
-            parser.error('%s names %s twice' % (option_string, values[0]))
-        setattr(namespace, self.dest, {**named, values[0]: values[1]})
 
 
 def typed():
@@ -570,8 +533,8 @@ def world_lines(world):
 def preflight():
     if sys.version_info < (3, 9):
         raise Failure('control-foundry needs Python 3.9 or newer; this is %s' % sys.version.split()[0])
-    if not (REPO / 'cmd' / 'lambda' / 'main.go').is_file() or not (REPO / 'host' / 'hostlib.py').is_file():
-        raise Failure('%s is not a Foundry checkout: cmd/lambda/main.go or host/hostlib.py is missing' % REPO)
+    if not (REPO / 'cmd' / 'lambda' / 'main.go').is_file() or not (REPO / 'go.mod').is_file():
+        raise Failure('%s is not a Foundry checkout: cmd/lambda/main.go or go.mod is missing' % REPO)
     tools = {}
     for name, command in (('go', ['go', 'version']), ('openssl', ['openssl', 'version']),
                           ('git', ['git', '--version'])):
@@ -1239,7 +1202,7 @@ def command_expect(arguments):
     return 0 if passed else 1
 
 
-# cli, fixture, tree
+# cli
 
 
 def cli_environment(run):
@@ -1309,139 +1272,6 @@ def command_cli(arguments):
     if results:
         return 0 if verdict == 'PASS' else 1
     return code
-
-
-def fixture_git(checkout, *arguments):
-    result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=verify-foundry',
-                             '-c', 'user.email=verify-foundry@example.invalid', '-c', 'commit.gpgsign=false',
-                             *arguments], cwd=str(checkout), capture_output=True, text=True)
-    if result.returncode:
-        raise Failure('git %s failed in the fixture checkout: %s' % (arguments[0], result.stderr.strip()))
-    return result.stdout.strip()
-
-
-def repository_tests():
-    """The repo's own test modules, for the stand-ins and synthetic pins they
-    already keep in step with the host tooling."""
-    for folder in ('tests', 'host'):
-        if str(REPO / folder) not in sys.path:
-            sys.path.insert(0, str(REPO / folder))
-
-
-def fixture_render_checkout(run, target):
-    """A clean Git checkout holding this working tree's host/ folder, and a
-    complete manifest pinned to its commit, as tests/test_render_revision.py
-    makes them. render.py refuses a checkout with uncommitted changes, so it
-    can't be run from a working tree under change."""
-    repository_tests()
-    from test_host import manifest
-    checkout = target / 'checkout'
-    shutil.copytree(REPO / 'host', checkout / 'host', ignore=shutil.ignore_patterns('__pycache__'))
-    # As in tests/test_render_revision.py: *.ignored lets a recipe drop a file Git ignores into host/templates.
-    (checkout / '.gitignore').write_text('__pycache__/\n*.ignored\n')
-    fixture_git(checkout, 'init', '--quiet')
-    fixture_git(checkout, 'add', '.')
-    fixture_git(checkout, 'commit', '--quiet', '-m', 'Stand-in checkout for verify-foundry')
-    value = manifest()
-    value['setup_revision'] = fixture_git(checkout, 'rev-parse', 'HEAD')
-    (target / 'manifest.json').write_text(json.dumps(value, indent=2) + '\n')
-    value['setup_revision'] = '0' * 40
-    (target / 'manifest-wrong-revision.json').write_text(json.dumps(value, indent=2) + '\n')
-    return ['checkout (clean, holds this working tree\'s host/): $VF_SCRATCH/render/checkout',
-            'complete manifest pinned to its commit: $VF_SCRATCH/render/manifest.json',
-            'the same manifest pinned to another commit: $VF_SCRATCH/render/manifest-wrong-revision.json',
-            'pins are synthetic, from tests/test_host.py: no deployed host or world']
-
-
-def fixture_recovery_set(run, target):
-    """A complete recovery set of synthetic files, captured by host/recovery.py
-    with the stand-ins of tests/test_recovery.py: capture itself runs only as
-    root on the host."""
-    repository_tests()
-    import test_recovery
-    case = test_recovery.RecoveryTest('test_help_does_not_touch_host')
-    case.setUp()
-    try:
-        checksum = case.capture()
-        shutil.copytree(case.output, target / 'set', symlinks=True)
-        revision = case.value['setup_revision']
-        worlds = case.value['worlds']
-    finally:
-        case.doCleanups()
-    (target / 'sha256').write_text(checksum + '\n')
-    (target / 'setup-revision').write_text(revision + '\n')
-    return ['recovery set: $VF_SCRATCH/recovery/set',
-            'its manifest checksum, as capture printed it: $VF_SCRATCH/recovery/sha256 (%s)' % checksum,
-            'the setup revision its Git bundle holds: $VF_SCRATCH/recovery/setup-revision',
-            'worlds in it: %s. Every file is synthetic, from tests/test_recovery.py' % ', '.join(worlds)]
-
-
-FIXTURES = {'render-checkout': ('render', fixture_render_checkout),
-            'recovery-set': ('recovery', fixture_recovery_set)}
-
-
-def command_fixture(arguments):
-    run = Run.select(arguments)
-    folder, make = FIXTURES[arguments.name]
-    target = run.scratch / folder
-    if target.exists():
-        if not arguments.fresh:
-            raise Failure('%s already exists. Make it again with: control-foundry fixture %s --fresh'
-                          % (target, arguments.name))
-        shutil.rmtree(target)
-    target.mkdir(mode=0o700)
-    lines = make(run, target)
-    run.step('fixture', arguments.name, 'made the %s fixture in the run\'s scratch folder' % arguments.name,
-             lines + ['$VF_SCRATCH is ' + str(run.scratch)])
-    return 0
-
-
-def command_tree(arguments):
-    run = Run.select(arguments)
-    root = REPO / arguments.directory.replace('$VF_SCRATCH', str(run.scratch))
-    if not root.is_dir():
-        run.step('tree', arguments.label, 'no such directory', [str(root) + ' is not a directory'], 'FAIL')
-        return 1
-    lines, modes, links = [str(root)], {'dir': {'.': '%04o' % stat.S_IMODE(root.lstat().st_mode)}, 'file': {}}, {}
-    for path in sorted(root.rglob('*'), key=lambda item: str(item.relative_to(root))):
-        if '.git' in path.relative_to(root).parts:
-            continue
-        info = path.lstat()
-        mode = '%04o' % stat.S_IMODE(info.st_mode)
-        name = str(path.relative_to(root))
-        if stat.S_ISLNK(info.st_mode):
-            links[name] = os.readlink(path)
-            lines.append('  link %s  %s -> %s' % (mode, name, os.readlink(path)))
-        elif stat.S_ISDIR(info.st_mode):
-            modes['dir'][name] = mode
-            lines.append('  dir  %s  %s/' % (mode, name))
-        else:
-            modes['file'][name] = mode
-            lines.append('  file %s  %s  %d bytes  sha256 %s' % (mode, name, info.st_size, sha256_file(path)[:16]))
-    results = []
-    named = arguments.expect or {}
-    for name, mode in sorted(named.items()):
-        results.append(('file %s has mode %s' % (name, mode), modes['file'].get(name) == mode,
-                        modes['file'].get(name, 'no such file')))
-    for kind, mode in (('file', arguments.expect_files_mode), ('dir', arguments.expect_dirs_mode)):
-        if mode is not None:
-            others = {name: saw for name, saw in modes[kind].items() if kind == 'dir' or name not in named}
-            wrong = ['%s %s' % item for item in sorted(others.items()) if item[1] != mode]
-            results.append(('every %s%s has mode %s' % ('directory' if kind == 'dir' else 'file',
-                                                        ' not named above' if kind == 'file' and named else '', mode),
-                            bool(others) and not wrong, ', '.join(wrong) or '%d of them' % len(others)))
-    for name, target in arguments.expect_link or []:
-        results.append(('%s links to %s' % (name, target), links.get(name) == target,
-                        links.get(name, 'no such link')))
-    for name in arguments.expect_dir or []:
-        results.append(('there is a directory %s' % name, name in modes['dir'],
-                        'it' if name in modes['dir'] else 'no such directory'))
-    if arguments.expect_files is not None:
-        results.append(('there are %d files' % arguments.expect_files, len(modes['file']) == arguments.expect_files,
-                        len(modes['file'])))
-    verdict, checked = verdict_lines(results)
-    run.step('tree', arguments.label, '%d entries under %s' % (len(lines) - 1, root.name), checked + lines, verdict)
-    return 1 if verdict == 'FAIL' else 0
 
 
 # evidence and cleanup
@@ -1732,28 +1562,6 @@ def parser():
     cli.add_argument('--expect-stderr', action='append', type=some, metavar='TEXT')
     cli.add_argument('--timeout', type=int, default=120, help='seconds before the command is stopped (default 120)')
     cli.set_defaults(handler=command_cli)
-
-    fixture = commands.add_parser('fixture', parents=[shared], help='make inputs for the host tooling')
-    fixture.add_argument('name', choices=sorted(FIXTURES))
-    fixture.add_argument('--fresh', action='store_true', help='remove the fixture first if it exists')
-    fixture.set_defaults(handler=command_fixture)
-
-    tree = commands.add_parser('tree', parents=[labelled], help='record the files, modes and digests in a directory',
-                               description='Record the files, modes and digests in a directory. With any --expect '
-                                           'option the step gets a verdict and exits 1 unless every one holds.')
-    tree.add_argument('directory', help="a path; write $VF_SCRATCH in single quotes for the run's scratch folder")
-    tree.add_argument('--expect', action=OncePerFile, type=file_with_mode, metavar='etc/foundry/host.json=0600',
-                      help='a file that must be there with this mode; repeat it')
-    tree.add_argument('--expect-files-mode', type=file_mode, action=Once, metavar='0644',
-                      help='the mode of every file that no --expect names')
-    tree.add_argument('--expect-dirs-mode', type=file_mode, action=Once, metavar='0700',
-                      help='the mode of every directory, the one that is listed included')
-    tree.add_argument('--expect-link', action='append', type=link_to, metavar='LINK=TARGET',
-                      help='a symbolic link and what it points to; repeat it')
-    tree.add_argument('--expect-dir', action='append', type=some, metavar='PATH',
-                      help='a directory that must be there; repeat it')
-    tree.add_argument('--expect-files', type=int, action=Once, metavar='COUNT', help='how many files there must be')
-    tree.set_defaults(handler=command_tree)
 
     commands.add_parser('evidence', parents=[shared], help='write summary.md and copy the logs into the evidence') \
         .set_defaults(handler=command_evidence)

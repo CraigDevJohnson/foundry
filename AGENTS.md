@@ -6,15 +6,16 @@ The management plane for Craig's hosted Foundry Virtual Tabletop: a Go
 controller on AWS Lambda that The Lobby calls to show the host's status and to
 start and stop it (`cmd/`, `internal/`), the OpenTofu that builds the host,
 the controller and the snapshots (`infra/`) and the deploy role
-(`infra/bootstrap/`), offline host tooling in the Python standard library
-(`host/`, `tests/`), and the docs (`docs/`). Read `README.md`, `CONTEXT.md`
-for the terms, and `CONTRIBUTING.md` for how changes land.
+(`infra/bootstrap/`), the service template (`host/templates/foundry.service`),
+operator scripts (`scripts/`), tests (`tests/`) and docs (`docs/`).
+Read `README.md`, `CONTEXT.md` for the terms, and `CONTRIBUTING.md` for how
+changes land.
 
 ## Commands
 
 - Go: `task ci` (formatting, vet, race tests, the Lambda build, govulncheck); `task fmt` formats.
 - OpenTofu: select the [pinned CLI](infra/README.md#commands), then run `tofu fmt -check -recursive infra`, then `tofu -chdir=infra init -backend=false -input=false -lockfile=readonly`, `validate` and `test`; the same three in `infra/bootstrap`.
-- Host tooling and `scripts/deploy.sh`: `python3 -m unittest discover -s tests -v`.
+- Host and operator scripts: `python3 -m unittest discover -s tests -v`. For the rendered service, timer and scripts, follow [Host contract](docs/host-contract.md#check-a-change-offline).
 - The controller on your computer: `task run` (needs AWS read credentials).
 
 ## Rules
@@ -41,4 +42,4 @@ Use a single-context layout with root `CONTEXT.md` and `docs/adr/`, created when
 
 ### Verification
 
-Use the `verify-foundry` skill to prove a change to the controller or the host tooling in the running program, not only in tests. It runs the controller against stand-ins for AWS on this computer, drives it as The Lobby and an operator do, and keeps the evidence in `.verify/`. It needs no AWS credentials. See `.agents/skills/verify-foundry/SKILL.md`.
+Use the [verify-foundry skill](.agents/skills/verify-foundry/SKILL.md) to prove controller changes in the running program. It runs the controller against stand-ins for AWS on this computer, drives it as The Lobby and an operator do, and keeps the evidence in `.verify/`. It needs no AWS credentials. The stand-ins record shutdown requests. Use the separate host checks above to test the shutdown script itself.

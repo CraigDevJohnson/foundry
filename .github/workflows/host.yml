@@ -30,17 +30,32 @@ jobs:
           cache: false
       - name: Install Task for the snapshot tests
         run: go install github.com/go-task/task/v3/cmd/task@v3.54.0
-      - name: Test host failure behavior and rendering
+      - name: Test host scripts and operator commands
         run: python3 -m unittest discover -s tests -v
-      - name: Prepare inert executables for syntax verification
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version_file: .opentofu-version
+          tofu_wrapper: false
+      - name: Initialize providers without a backend
+        run: tofu -chdir=infra init -backend=false -input=false -lockfile=readonly
+      - name: Verify the units and scripts sent to the host
+        shell: bash
         run: |
-          sudo install -m 0755 /usr/bin/true /usr/local/sbin/foundry-host
-          if [ ! -x /usr/bin/node ]; then
-            sudo install -m 0755 /usr/bin/true /usr/bin/node
-          fi
-      - name: Verify systemd templates without starting services
-        run: |
-          systemd-analyze verify --man=no \
-            host/templates/foundry.service \
-            host/templates/foundry-cert-renew.service \
-            host/templates/foundry-cert-renew.timer
+          set -euo pipefail
+          root=$(mktemp -d)
+          trap 'rm -rf "$root"' EXIT
+          tofu -chdir=infra test -filter=tests/foundry.tftest.hcl -json -verbose |
+            python3 scripts/extract-host-files.py "$root"
+
+          for script in "$root/user-data" "$root"/*.sh; do
+            bash -n "$script"
+          done
+          shellcheck "$root"/*.sh
+
+          # The drop-in must supply the timer's only schedule.
+          units="$root/etc/systemd/system"
+          printf '[Unit]\nDescription=Certbot renewal\n' > "$units/certbot-renew.timer"
+          install -Dm755 /usr/bin/true "$root/usr/bin/node-24"
+          systemd-analyze verify --root="$root" --man=no --recursive-errors=no \
+            "$units/foundry.service" "$units/certbot-renew.timer"
