@@ -31,7 +31,10 @@ def heredoc(script, writer, tag):
     if lines.count(header) != 1:
         sys.exit(f"Expected one heredoc for {writer}")
     start = lines.index(header) + 1
-    end = lines.index(f"{tag}\n", start)
+    try:
+        end = lines.index(f"{tag}\n", start)
+    except ValueError:
+        sys.exit(f"Missing {tag} terminator for {writer}")
     body = "".join(lines[start:end])
     if not body.strip():
         sys.exit(f"Empty heredoc for {writer}")
@@ -40,6 +43,7 @@ def heredoc(script, writer, tag):
 
 def extract(root, resources):
     user_data = resources["aws_instance.host"]["user_data"]
+    (root / "user-data").write_text(user_data)
     units = root / "etc/systemd/system"
     for name, tag in [
         ("foundry.service", "UNIT"),

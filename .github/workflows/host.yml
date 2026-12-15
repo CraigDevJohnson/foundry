@@ -48,7 +48,7 @@ jobs:
           tofu -chdir=infra test -filter=tests/foundry.tftest.hcl -json -verbose |
             python3 scripts/extract-host-files.py "$root"
 
-          for script in "$root"/*.sh; do
+          for script in "$root/user-data" "$root"/*.sh; do
             bash -n "$script"
           done
           shellcheck "$root"/*.sh
