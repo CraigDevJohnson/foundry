@@ -12,6 +12,10 @@ provides `POST /server/start` and `POST /server/stop`
 > **Access decision superseded on 2026-11-14.** Craig moved start and stop
 > to Foundry Admin. See the [current access rule](../../CONTEXT.md#operator)
 > and [The Lobby's record](https://github.com/CraigDevJohnson/the-lobby/blob/main/docs/foundry-backend.md#how-the-site-calls-it).
+>
+> The [admin count](../status-api.md#get-adminserver) added in #78 can tell
+> the operator how many users are connected. It cannot identify them or
+> replace the confirmation below.
 
 A start is one EC2 `StartInstances` on the host. A stop sends the host a new
 Systems Manager command document, `foundry-stop`

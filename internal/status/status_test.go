@@ -3,6 +3,8 @@ package status
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -221,6 +223,64 @@ func TestObservedAtIsWhenTheObservationFinished(t *testing.T) {
 	before := time.Now()
 	if report := s.Observe(context.Background()); report.ObservedAt.Before(before) || report.ObservedAt.After(time.Now()) {
 		t.Fatalf("default clock gave %v", report.ObservedAt)
+	}
+}
+
+func TestObservedUsers(t *testing.T) {
+	stamp := strconv.FormatInt(testNow.Unix(), 10)
+	fresh := stamp + ":2"
+	for _, test := range []struct {
+		name           string
+		tags           []string
+		launch, finish time.Time
+		want           *uint64
+	}{
+		{"zero", []string{stamp + ":0"}, testLaunch, testNow, aws.Uint64(0)},
+		{"at launch", []string{fresh}, testNow, testNow, aws.Uint64(2)},
+		{"maximum safe integer", []string{stamp + ":9007199254740991"}, testLaunch, testNow, aws.Uint64(9007199254740991)},
+		{"at limit", []string{fresh}, testLaunch, testNow.Add(30 * time.Second), aws.Uint64(2)},
+		{"expired by completion", []string{fresh}, testLaunch, testNow.Add(30*time.Second + time.Nanosecond), nil},
+		{"future", []string{fresh}, testLaunch, testNow.Add(-time.Second), nil},
+		{"no launch", []string{fresh}, time.Time{}, testNow, nil},
+		{"previous launch", []string{fresh}, testNow.Add(time.Millisecond), testNow.Add(time.Second), nil},
+		{"missing", nil, testLaunch, testNow, nil},
+		{"unknown", []string{"unknown"}, testLaunch, testNow, nil},
+		{"duplicate", []string{fresh, fresh}, testLaunch, testNow, nil},
+		{"empty duplicate", []string{"", fresh}, testLaunch, testNow, nil},
+		{"missing timestamp", []string{"2"}, testLaunch, testNow, nil},
+		{"signed timestamp", []string{"+" + fresh}, testLaunch, testNow, nil},
+		{"padded timestamp", []string{"0" + fresh}, testLaunch, testNow, nil},
+		{"overflow timestamp", []string{"9223372036854775808:1"}, testLaunch, testNow, nil},
+		{"negative", []string{stamp + ":-1"}, testLaunch, testNow, nil},
+		{"signed", []string{stamp + ":+1"}, testLaunch, testNow, nil},
+		{"padded", []string{stamp + ":01"}, testLaunch, testNow, nil},
+		{"fraction", []string{stamp + ":1.5"}, testLaunch, testNow, nil},
+		{"trailing data", []string{fresh + ":3"}, testLaunch, testNow, nil},
+		{"unsafe integer", []string{stamp + ":9007199254740992"}, testLaunch, testNow, nil},
+		{"oversized", []string{fresh + strings.Repeat("0", 1024)}, testLaunch, testNow, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := testService(t)
+			calls := 0
+			s.EC2 = ec2Func(func(context.Context, *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+				calls++
+				out := hostOutput("running")
+				host := &out.Reservations[0].Instances[0]
+				host.LaunchTime = aws.Time(test.launch)
+				for _, value := range test.tags {
+					host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:users"), Value: aws.String(value)})
+				}
+				return out, nil
+			})
+			s.Now = func() time.Time { return test.finish }
+			r := s.Observe(t.Context())
+			if calls != 1 || r.Host.State != "running" || r.HTTPS.State != "responding" || r.Stop.State != "none" {
+				t.Fatalf("DescribeInstances calls=%d, report=%+v", calls, r)
+			}
+			if got := r.Host.Users; (got == nil) != (test.want == nil) || aws.ToUint64(got) != aws.ToUint64(test.want) {
+				t.Errorf("users=%d (present=%t), want %d (present=%t)", aws.ToUint64(got), got != nil, aws.ToUint64(test.want), test.want != nil)
+			}
+		})
 	}
 }
 

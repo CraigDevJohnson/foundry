@@ -330,6 +330,28 @@ func TestStopNeedsTheConfirmation(t *testing.T) {
 	}
 }
 
+func TestUsersDoNotChangeStartOrStop(t *testing.T) {
+	for _, users := range []uint64{0, 876543210123} {
+		r := readyHost
+		r.Host.Users = &users
+		change := &changer{}
+		h, logs := changeServer(fixed(r), change)
+		start := post(h, "/server/start", "")
+		decodeStatus(t, start, http.StatusOK)
+		checkCode(t, post(h, "/server/stop", "{}"), http.StatusBadRequest, "confirmation_required")
+		stop := post(h, "/server/stop", confirmation)
+		decodeStatus(t, stop, http.StatusAccepted)
+		if starts, stops := change.counts(); starts != 0 || stops != 1 {
+			t.Fatalf("starts=%d stops=%d", starts, stops)
+		}
+		for _, output := range []string{start.Body.String(), stop.Body.String(), logs.String()} {
+			if strings.Contains(output, "users") || strings.Contains(output, "876543210123") {
+				t.Errorf("user count exposed: %s", output)
+			}
+		}
+	}
+}
+
 // A running host is sent the stop, and the answer says it is stopping.
 func TestStopStopsARunningHost(t *testing.T) {
 	for _, test := range []struct {

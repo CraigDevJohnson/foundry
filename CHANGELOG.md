@@ -6,6 +6,10 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- [Admin status](docs/status-api.md#get-adminserver) can report the number
+  connected to an active world. The player response omits it. Stopping
+  still requires confirmation even at zero (refs #78).
+
 - [Patch Amazon Linux](docs/operations.md#patch-amazon-linux) from Host
   control between sessions. The new manual action backs up both volumes
   before starting the host and installs the release reviewed in Git (refs #74).

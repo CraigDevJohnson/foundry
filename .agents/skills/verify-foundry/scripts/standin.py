@@ -152,8 +152,8 @@ class World:
         elif op == 'stop-command':
             self.change_stop_command(request)
         elif op == 'tag':
-            if request.get('key') not in (STOP_COMMAND_TAG, STOP_REQUESTED_TAG) or not request.get('value'):
-                raise ControlError('tag takes %s or %s and a value' % (STOP_COMMAND_TAG, STOP_REQUESTED_TAG))
+            if request.get('key') not in (STOP_COMMAND_TAG, STOP_REQUESTED_TAG, 'foundry:users') or not request.get('value'):
+                raise ControlError('tag needs a stop or user-count key and a value')
             self.tags[request['key']] = str(request['value'])
         elif op == 'fault':
             operation, code = request.get('operation'), request.get('code')

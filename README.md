@@ -12,6 +12,8 @@ Craig operates the installation for up to five concurrent users. In The Lobby,
 and the join link. Only [Foundry Admin](https://craigdevjohnson.com/foundry/admin)
 offers **Start Foundry** and **Stop Foundry**. See
 [who can use each page](CONTEXT.md#operator).
+The [admin status API](docs/status-api.md#get-adminserver) can report a
+recent connection count. Always confirm nobody is playing before stopping.
 
 This repository owns the Foundry backend, operations, and reproducible host
 and service setup. The design interview on 2026-09-08 established the

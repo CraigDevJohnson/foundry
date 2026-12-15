@@ -9,6 +9,10 @@ host includes those changes.
 override for `certbot-renew.timer`. See [certificate renewal](operations.md#certificate-renewal)
 for the boot check, daily schedule and nginx reload.
 
+Both first boot and the **proxy** action install the
+[connected-user sampler](operations.md#connected-users). Its timer runs
+independently of `foundry.service`. A failed sample cannot delay start or stop.
+
 [Host control](../Taskfile.yml) runs `foundry-shutdown` before stopping the
 instance. [The controller](../infra/controller.tf) sends `foundry-stop`,
 which embeds the same [shutdown script](../infra/templates/foundry-shutdown.sh)
@@ -34,13 +38,17 @@ On Linux, follow [Host contract](../.github/workflows/host.yml) with the
 [pinned OpenTofu CLI](../infra/README.md#commands). The workflow reads
 the `host_instance_settings` plan from the [mocked tests](../infra/tests/foundry.tftest.hcl).
 
-- `bash -n` checks EC2 user data. `systemd-analyze verify` checks the
-  service and the renewal timer override extracted from that script.
+- The extractor enforces EC2’s 16 KiB limit before it decompresses user data.
+  `bash -n` checks the script. `systemd-analyze verify` checks the Foundry
+  service, renewal timer override, and user sampler service and timer.
+- The [proxy check](../tests/check_proxy_status.py) runs a temporary nginx
+  process on local Unix sockets. It checks that both HTTP and HTTPS deny
+  `/api/status` while `/join` still works. It needs nginx, curl and OpenSSL.
 - The stop, proxy and patch commands from Systems Manager and their
   embedded shell scripts must pass both `bash -n` and ShellCheck.
   The [patch checks](../tests/check_patch_script.py) run the rendered
   command with stand-ins for package, service and power operations.
 
-The checks never start services or send commands to the host.
+The checks never start Foundry or send commands to the host.
 The [original offline contract](https://github.com/CraigDevJohnson/foundry/blob/7124214512f17f3df002a7fa89343dbaf353e60e/docs/host-contract.md)
 describes the earlier design retired in [#73](https://github.com/CraigDevJohnson/foundry/issues/73).

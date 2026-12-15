@@ -74,6 +74,7 @@ control-foundry request POST /server/start
 control-foundry request POST /server/stop --json '{"nobody_playing": true}'
 control-foundry invoke POST /server/stop --json '{"nobody_playing": true}' --member member@example.com
 control-foundry invoke GET /server --caller operator
+control-foundry invoke GET /admin/server --caller site
 ```
 
 `request` sends what curl sends: no browser headers unless you add them with `--header "Name: value"`. `invoke` hands the controller a Function URL event. `--caller` is the identity AWS would have verified: `site` (the default), `other-site`, `operator`, `unsigned`, or a full session ARN. `--member` is the `X-Lobby-Member` header.
@@ -113,7 +114,7 @@ control-foundry world host pending --after DescribeInstances
 - `world agent`: the Systems Manager agent: `online`, `offline` or `absent` (no record).
 - `world join-page`: how Foundry's join page answers: `up` (200), `down` (connection reset), `bad-gateway` (502), `license` (302 to `/license`), `oversize` (more than 64 KiB), `slow` (no answer within the probe's 3 seconds) or `untrusted` (a certificate the controller does not trust).
 - `world stop-command`: what Systems Manager reports for the stop the controller sent since the last `world reset`: a status such as `Pending`, `InProgress`, `Success`, `Failed`, `TimedOut` or `Cancelled`, `Unheard-of` for one the controller does not know, or `forget` for a record it no longer keeps. `--requested-ago` moves the stop into the past. `--document NAME`, `--command-id ID` and `--instance ID` make it the record of another document, another command or another instance. Before a stop was sent it answers `no stop has been sent since the last world reset`.
-- `world tag KEY VALUE`: one of the host's two stop tags, written by hand instead of by the controller, such as `foundry:stop-command not-a-command-id`. After a `world reset` it is the only one of the two.
+- `world tag KEY VALUE` sets a stop tag or the host’s count tag in the stand-in. Use `foundry:stop-command not-a-command-id` for a bad stop or `foundry:users "$(date +%s):0"` for a fresh zero.
 - `world fault OPERATION CODE`: one AWS operation fails with that error code until you set it to `ok`. `hang` gives no answer in time.
 
 The stand-in changes by itself only where AWS would at once: `StartInstances` on a stopped host makes it `pending`, `SendCommand` records an `InProgress` stop, `CreateTags` writes the tags. What takes time on AWS is yours to do: `world host running` is EC2 finishing the boot, `world stop-command Success` is the shutdown finishing, `world host stopping` then `world host stopped` is the host powering off. Rules about time are reached by saying how long ago something happened, never by waiting.

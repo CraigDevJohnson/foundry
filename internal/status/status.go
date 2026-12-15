@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
 
@@ -74,11 +75,13 @@ type Observation struct {
 // HostObservation is EC2's view of the instance. LaunchTime is when EC2 last
 // started it, which EC2 resets on every start; it is zero when EC2 gave none.
 // StopCommand and StopRequested are the host's stop tags, empty when absent.
+// Users is the latest fresh count from this launch, nil when unknown.
 type HostObservation struct {
 	Observation
 	LaunchTime    time.Time
 	StopCommand   string
 	StopRequested string
+	Users         *uint64
 }
 
 type SSMObservation struct {
@@ -123,7 +126,7 @@ type Service struct {
 // and stops checked, independently of each other. Each call has
 // ProviderTimeout, shortened by any deadline on ctx.
 func (s *Service) Observe(ctx context.Context) Report {
-	host := s.host(ctx)
+	host, usersTag := s.host(ctx)
 	ssmObservation := SSMObservation{Observation: Observation{State: "not_checked", Reason: "host_not_running"}}
 	https := HTTPSObservation{Observation: Observation{State: "not_checked", Reason: "host_not_running"}}
 	stop := StopObservation{Observation: Observation{State: "not_checked", Reason: "host_not_running"}}
@@ -145,7 +148,31 @@ func (s *Service) Observe(ctx context.Context) Report {
 		go func() { defer pending.Done(); stop = s.stop(ctx, host) }()
 		pending.Wait()
 	}
-	return Report{Host: host, SSM: ssmObservation, HTTPS: https, Stop: stop, ObservedAt: s.now().UTC()}
+	finished := s.now().UTC()
+	host.Users = userCount(usersTag, host.LaunchTime, finished)
+	return Report{Host: host, SSM: ssmObservation, HTTPS: https, Stop: stop, ObservedAt: finished}
+}
+
+var usersTagPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,18}):(0|[1-9][0-9]{0,15})$`)
+
+func userCount(tag string, launched, finished time.Time) *uint64 {
+	fields := usersTagPattern.FindStringSubmatch(tag)
+	if fields == nil || launched.IsZero() {
+		return nil
+	}
+	seconds, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || seconds > finished.Unix() {
+		return nil
+	}
+	sampled := time.Unix(seconds, 0)
+	if sampled.Before(launched) || finished.Sub(sampled) > 30*time.Second {
+		return nil
+	}
+	users, err := strconv.ParseUint(fields[2], 10, 53) // Exact in JavaScript.
+	if err != nil {
+		return nil
+	}
+	return &users
 }
 
 func (s *Service) now() time.Time {
@@ -155,28 +182,29 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
-func (s *Service) host(ctx context.Context) HostObservation {
+func (s *Service) host(ctx context.Context) (HostObservation, string) {
 	ctx, cancel := context.WithTimeout(ctx, ProviderTimeout)
 	defer cancel()
 	output, err := s.EC2.DescribeInstances(ctx, &ec2.DescribeInstancesInput{InstanceIds: []string{s.Config.InstanceID}})
 	if err != nil {
 		var apiError smithy.APIError
 		if errors.As(err, &apiError) && apiError.ErrorCode() == "InvalidInstanceID.NotFound" {
-			return hostObservation("not_found", "no_record")
+			return hostObservation("not_found", "no_record"), ""
 		}
-		return hostObservation("unknown", providerReason(err))
+		return hostObservation("unknown", providerReason(err)), ""
 	}
 	if output == nil || aws.ToString(output.NextToken) != "" {
-		return hostObservation("unknown", "unexpected_record")
+		return hostObservation("unknown", "unexpected_record"), ""
 	}
 	count := 0
-	var state, stopCommand, stopRequested string
+	var state, stopCommand, stopRequested, usersTag string
+	var usersTagCount int
 	var launched time.Time
 	for _, reservation := range output.Reservations {
 		for _, instance := range reservation.Instances {
 			count++
 			if aws.ToString(instance.InstanceId) != s.Config.InstanceID || instance.State == nil {
-				return hostObservation("unknown", "unexpected_record")
+				return hostObservation("unknown", "unexpected_record"), ""
 			}
 			state = string(instance.State.Name)
 			launched = aws.ToTime(instance.LaunchTime).UTC()
@@ -186,24 +214,30 @@ func (s *Service) host(ctx context.Context) HostObservation {
 					stopCommand = aws.ToString(tag.Value)
 				case StopRequestedTag:
 					stopRequested = aws.ToString(tag.Value)
+				case "foundry:users":
+					usersTagCount++
+					usersTag = aws.ToString(tag.Value)
 				}
 			}
 		}
 	}
 	if count == 0 {
-		return hostObservation("not_found", "no_record")
+		return hostObservation("not_found", "no_record"), ""
 	}
 	if count != 1 {
-		return hostObservation("unknown", "unexpected_record")
+		return hostObservation("unknown", "unexpected_record"), ""
 	}
 	switch state {
 	case "pending", "running", "shutting-down", "terminated", "stopping", "stopped":
 		result := hostObservation(state, "observed")
 		result.LaunchTime = launched
 		result.StopCommand, result.StopRequested = stopCommand, stopRequested
-		return result
+		if state != "running" || usersTagCount != 1 {
+			usersTag = ""
+		}
+		return result, usersTag
 	default:
-		return hostObservation("unknown", "unexpected_state")
+		return hostObservation("unknown", "unexpected_state"), ""
 	}
 }
 
