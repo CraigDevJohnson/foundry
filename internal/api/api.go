@@ -18,9 +18,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/awslabs/aws-lambda-go-api-proxy/core"
-
 	"github.com/CraigDevJohnson/foundry/internal/control"
+	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
 	"github.com/CraigDevJohnson/foundry/internal/status"
 )
 
@@ -425,12 +424,10 @@ type asker struct {
 // (on a developer's computer) has the caller "local". The Member header is
 // believed only from the site's role, and only as a plain email address.
 func (h *Handler) whoAsked(r *http.Request) asker {
-	who := asker{caller: "local"}
-	request, ok := core.GetAPIGatewayV2ContextFromContext(r.Context())
-	if !ok || request.Authorizer == nil || request.Authorizer.IAM == nil || request.Authorizer.IAM.UserARN == "" {
-		return who
+	who := asker{caller: lambdaurl.CallerARN(r.Context())}
+	if who.caller == "" {
+		return asker{caller: "local"}
 	}
-	who.caller = request.Authorizer.IAM.UserARN
 	if h.SiteSession != "" && strings.HasPrefix(who.caller, h.SiteSession) {
 		who.member = member(r.Header.Get("X-Lobby-Member"))
 	}

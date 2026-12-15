@@ -6,6 +6,8 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- The controller now uses AWS's Function URL event types. This removes
+  the archived API Gateway adapter and nine indirect dependencies (refs #79).
 - [Diagnose](docs/operations.md#diagnose-the-host) in Host control reports
   service health, capacity, certificate renewal and installed versions
   without an interactive shell (refs #75).
