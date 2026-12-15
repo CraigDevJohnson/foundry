@@ -523,16 +523,6 @@ def nginx_serves_lineage(record, instance_id, lineage_text):
     return expiry
 
 
-def foundry_status():
-    """Foundry's own /api/status: the active world and user count."""
-    result = run(['curl', '-sS', '--max-time', '15', f'{BASE_URL}/api/status'], check=False)
-    try:
-        data = json.loads(result.stdout)
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
-
-
 # --- The run ---
 
 def checks(args, record, instance_id, initial_state):
@@ -649,10 +639,6 @@ def checks(args, record, instance_id, initial_state):
     else:
         record.check(expiry.date() > CURRENT_EXPIRY,
                      f'The served certificate expires {day(expiry)}, later than {CURRENT_EXPIRY}')
-    status = foundry_status()
-    if status:
-        record.note(f'Foundry `/api/status`: world `{status.get("world")}`, '
-                    f'version {status.get("version")}, users {status.get("users")}.')
 
     # 6. The browser checks only a person can do
     if not args.no_browser_pause:

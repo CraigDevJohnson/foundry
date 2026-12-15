@@ -1,14 +1,6 @@
 #!/bin/bash
-# The foundry-proxy-setup document (infra/ci.tf), which Host control's proxy
-# action sends (ADR 0008). User data runs only at first boot, so this is how
-# the reverse proxy reaches a host built before it, and how a later change to
-# the proxy scripts reaches a built host: it installs this commit's
-# proxy options helper, setup script and certbot hook, runs the setup, points
-# Foundry's options.json at the proxy, restarts Foundry only if that changed,
-# tests the renewal, and checks /join through nginx on the host.
-#
-# It is idempotent: a run that finds everything in place changes nothing and
-# restarts nothing.
+# User data runs only at first boot. Host control's proxy action uses this
+# document to update an existing host without rebuilding it (ADR 0008).
 set -euo pipefail
 
 hostname=foundry.craigdevjohnson.com
@@ -31,6 +23,9 @@ install_script() {
 
 install_script /usr/local/sbin/foundry-proxy-options <<'FOUNDRY_PROXY_OPTIONS'
 ${proxy_options}FOUNDRY_PROXY_OPTIONS
+
+install_script /usr/local/sbin/foundry-users <<'FOUNDRY_USERS'
+${user_sampler}FOUNDRY_USERS
 
 install_script /usr/local/sbin/foundry-proxy-setup <<'FOUNDRY_PROXY_SETUP'
 ${proxy_setup}FOUNDRY_PROXY_SETUP

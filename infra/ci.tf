@@ -12,6 +12,7 @@ locals {
   # and runs the setup (ADR 0008).
   proxy_apply_script = templatefile("${path.module}/templates/foundry-proxy-apply.sh.tftpl", {
     proxy_options = file("${path.module}/templates/foundry-proxy-options.py")
+    user_sampler  = file("${path.module}/templates/foundry-users.py")
     proxy_setup   = file("${path.module}/templates/foundry-proxy-setup.sh")
     cert_deploy   = file("${path.module}/templates/foundry-cert-deploy.sh")
   })
@@ -116,11 +117,12 @@ resource "aws_ssm_document" "proxy_setup" {
         for script, terminator in {
           "templates/foundry-proxy-options.py" = "FOUNDRY_PROXY_OPTIONS"
           "templates/foundry-proxy-setup.sh"   = "FOUNDRY_PROXY_SETUP"
+          "templates/foundry-users.py"         = "FOUNDRY_USERS"
           "templates/foundry-cert-deploy.sh"   = "FOUNDRY_CERT_DEPLOY"
         } :
         endswith(file("${path.module}/${script}"), "\n") && !can(regex("(?m)^${terminator}$", file("${path.module}/${script}")))
       ])
-      error_message = "Each script embedded in templates/foundry-proxy-apply.sh.tftpl must end with a newline and must not contain its own heredoc terminator (FOUNDRY_PROXY_OPTIONS, FOUNDRY_PROXY_SETUP or FOUNDRY_CERT_DEPLOY) on a line by itself."
+      error_message = "Each script embedded in templates/foundry-proxy-apply.sh.tftpl must end with a newline and must not contain its own heredoc terminator (FOUNDRY_PROXY_OPTIONS, FOUNDRY_PROXY_SETUP, FOUNDRY_USERS or FOUNDRY_CERT_DEPLOY) on a line by itself."
     }
   }
 }

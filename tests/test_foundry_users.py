@@ -1,0 +1,156 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
+from pathlib import Path
+import runpy
+import socket
+import subprocess
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+
+PROGRAM = Path(__file__).resolve().parents[1] / 'infra/templates/foundry-users.py'
+INSTANCE = 'i-0123456789abcdef0'
+OK = b'HTTP/1.1 200 OK\r\n'
+EMPTY = b'{"active":true,"users":0}'
+
+
+def chunked(body):
+    return b'%x\r\n' % len(body) + body + b'\r\n0\r\n\r\n'
+
+
+class UserSamplerTests(unittest.TestCase):
+    def invoke(self, reply, expected='unknown', *, args=(INSTANCE,), error=None):
+        out, err = io.StringIO(), io.StringIO()
+        attempts, requests = [], []
+        connect = socket.socket.connect
+        with socket.socket() as server:
+            server.bind(('127.0.0.1', 0))
+            server.listen()
+            server.settimeout(3)
+
+            def local_only(sock, address):
+                attempts.append(address)
+                if reply is None:
+                    raise ConnectionRefusedError('private')
+                connect(sock, server.getsockname())
+
+            def respond():
+                conn, _ = server.accept()
+                with conn:
+                    conn.settimeout(3)
+                    request = b''
+                    while b'\r\n\r\n' not in request:
+                        data = conn.recv(4096)
+                        if not data:
+                            break
+                        request += data
+                    requests.append(request)
+                    clock.return_value += 1
+                    try:
+                        if callable(reply):
+                            reply(conn)
+                        else:
+                            conn.sendall(reply)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+
+            with patch('sys.argv', [str(PROGRAM), *args]), patch('time.time', return_value=1700000000.5) as clock, \
+                    patch('socket.socket.connect', local_only), patch('subprocess.run', side_effect=error) as aws, \
+                    redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as result:
+                if reply is not None:
+                    thread = threading.Thread(target=respond)
+                    thread.start()
+                    self.addCleanup(thread.join, 4)
+                runpy.run_path(str(PROGRAM), run_name='__main__')
+        self.assertEqual((out.getvalue(), err.getvalue()), ('', ''))
+        if expected is None:
+            self.assertNotEqual(result.exception.code, 0)
+            self.assertEqual(attempts, [])
+            aws.assert_not_called()
+            return
+        self.assertEqual(result.exception.code, 1 if error else 0)
+        self.assertEqual(attempts, [('127.0.0.1', 30000)])
+        if reply is not None:
+            self.assertEqual(requests[0].split(b'\r\n')[0], b'GET /api/status HTTP/1.0')
+            self.assertIn(b'\r\nconnection: close\r\n', requests[0].lower())
+        aws.assert_called_once()
+        command, = aws.call_args.args
+        self.assertEqual(command, ['/usr/bin/aws', 'ec2', 'create-tags', '--region', 'us-west-2',
+                                   '--resources', args[0], '--tags', 'Key=foundry:users,Value=' + expected])
+        for stream in ('stdin', 'stdout', 'stderr'):
+            self.assertEqual(aws.call_args.kwargs[stream], subprocess.DEVNULL)
+        self.assertEqual(aws.call_args.kwargs['timeout'], 5)
+        self.assertNotIn('AWS_PROFILE', aws.call_args.kwargs['env'])
+
+    def test_count_without_world_and_with_private_fields(self):
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000000:0')
+        self.invoke(OK + b'\r\n{\n\t"active":true,"users":1,"world":"private","players":["secret"]}\r\n',
+                    '1700000000:1')
+        self.invoke(OK + b'\r\n{"active":true,"users":9007199254740991}', '1700000000:9007199254740991',
+                    args=('i-0123abcd',))
+
+    def test_unreliable_readings_invalidate_the_tag(self):
+        for body in (
+            b'[]', b'null', b'{}', b'{"active":true}', b'{"users":0}',
+            b'{"active":1,"users":1}', b'{"active":false,"users":0}',
+            b'{"active":true,"users":0,"users":1}', b'{"active":false,"active":true,"users":0}',
+            b'{"active":true,"users":0,"extra":{"x":1,"\\u0078":2}}',
+            b'{"active":true,"users":1,"extra":NaN}', b'{"active":true,"users":1,"x":"\xff"}',
+            b'{"active":true,"users":1,"x":["\\u0000"]}', b'{"active":true,"users":1,"x":"\\ud800"}',
+            EMPTY + b'junk', EMPTY[:-1], b'[' * 2000,
+        ):
+            with self.subTest(body=body):
+                self.invoke(OK + b'\r\n' + body)
+        for value in (b'true', b'false', b'null', b'"0"', b'1.0', b'1e0', b'-1', b'-0', b'9007199254740992'):
+            with self.subTest(value=value):
+                self.invoke(OK + b'\r\n{"active":true,"users":' + value + b'}')
+
+    def test_byte_limit_and_http_framing(self):
+        body = b'{"extra":"' + 'é'.encode() * 32000 + b'",' + EMPTY[1:]
+        for size, expected in ((65536, '1700000000:0'), (65537, 'unknown')):
+            data = body.ljust(size)
+            self.invoke(OK + b'\r\n' + data, expected)
+        for chunks in (chunked(EMPTY), chunked(EMPTY)[:-2], chunked(EMPTY).replace(b'}\r\n', b'}xx')):
+            with self.subTest(chunks=chunks):
+                self.invoke(OK + b'Transfer-Encoding: chunked\r\n\r\n' + chunks)
+        self.invoke(OK + b'Content-Length:   25 \t\r\n\r\n' + EMPTY, '1700000000:0')
+        for length in (b'100', b'bad', b'-5', b'25\r\nContent-Length: 26'):
+            self.invoke(OK + b'Content-Length: ' + length + b'\r\n\r\n' + EMPTY)
+        self.invoke(OK + b'Transfer-Encoding: chunked\r\nContent-Length: 25\r\n\r\n' + chunked(EMPTY))
+        self.invoke(OK + (b'X-Test: ' + b'a' * 48000 + b'\r\n') * 3 + b'\r\n' + EMPTY)
+
+    def test_late_final_read_does_not_publish_a_count(self):
+        receive = socket.socket.recv_into
+        with patch('time.monotonic', return_value=100.0) as clock:
+            def late_read(sock, buffer, *args):
+                received = receive(sock, buffer, *args)
+                clock.return_value = 102.01
+                return received
+
+            with patch('socket.socket.recv_into', late_read):
+                self.invoke(OK + b'Content-Length: 25\r\n\r\n' + EMPTY)
+
+    def test_unreachable_redirect_and_error(self):
+        self.invoke(None)
+        self.invoke(b'HTTP/1.1 302 Found\r\nLocation: http://example.invalid/\r\n\r\n' + EMPTY)
+        self.invoke(b'HTTP/1.1 503 Unavailable\r\n\r\n' + EMPTY)
+
+    def test_trickle_cannot_extend_the_two_second_deadline(self):
+        def trickle(conn):
+            for data in (OK, b'X-Test: ok\r\n', b'\r\n', EMPTY):
+                conn.sendall(data)
+                time.sleep(0.8)
+        self.invoke(trickle)
+
+    def test_invalid_target_does_nothing(self):
+        for args in ((), ('--help',), (INSTANCE + '\n',), ('i-0123abcd0',), (INSTANCE, 'extra')):
+            with self.subTest(args=args):
+                self.invoke(None, None, args=args)
+
+    def test_publish_failures_exit_unsuccessfully_and_silently(self):
+        for error in (FileNotFoundError('private'), subprocess.TimeoutExpired('private', 5),
+                      subprocess.CalledProcessError(1, 'private')):
+            with self.subTest(error=error):
+                self.invoke(OK + b'\r\n' + EMPTY, '1700000000:0', error=error)

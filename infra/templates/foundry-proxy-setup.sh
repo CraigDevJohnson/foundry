@@ -75,13 +75,17 @@ CONF
 chmod 0644 /etc/nginx/nginx.conf
 
 cat >"$http_conf" <<CONF
-# Port 80: certbot's HTTP-01 challenge from the webroot, everything else to HTTPS.
 server {
     listen 80;
     server_name $hostname;
 
     location /.well-known/acme-challenge/ {
         root $webroot;
+    }
+
+    location ~* ^/api/status(/|$) {
+        access_log off;
+        return 404;
     }
 
     location / {
@@ -105,6 +109,11 @@ server {
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 1d;
     ssl_session_tickets off;
+
+    location ~* ^/api/status(/|$) {
+        access_log off;
+        return 404;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:30000;
@@ -170,8 +179,46 @@ UNIT
 chmod 0644 "$cert_boot_tmp"
 mv -f "$cert_boot_tmp" "$cert_boot_unit"
 trap - EXIT
+
+install_users_unit() (
+  local target="/etc/systemd/system/$1" tmp
+  tmp=$(mktemp "$target.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  cat >"$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$target"
+)
+
+instance_id=$(cloud-init query v1.instance_id)
+[[ $instance_id =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]] || exit 1
+install_users_unit foundry-users.service <<SERVICE
+[Unit]
+Description=Report the Foundry connected-user count
+After=network-online.target time-sync.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/foundry-users $instance_id
+TimeoutStartSec=9s
+StandardOutput=null
+StandardError=null
+SERVICE
+install_users_unit foundry-users.timer <<'TIMER'
+[Unit]
+Description=Sample Foundry connections
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+TIMER
 systemctl daemon-reload
 systemctl enable foundry-cert-boot.service
+systemctl enable --now foundry-users.timer
 
 # --- Foundry's side, which this script never writes (it is on the data volume) ---
 if [ -f "$options_json" ] && [ ! -L "$options_json" ]; then
