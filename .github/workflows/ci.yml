@@ -69,5 +69,5 @@ jobs:
         run: tofu -chdir=infra/bootstrap init -backend=false -input=false -lockfile=readonly
       - name: Validate the deploy role's root
         run: tofu -chdir=infra/bootstrap validate
-      - name: Test the deploy role's limits (mocked provider)
+      - name: Test the deploy role's permissions and policy sizes offline
         run: tofu -chdir=infra/bootstrap test

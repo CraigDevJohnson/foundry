@@ -31,10 +31,14 @@ proxy on your shell's PATH and run `tenv tofu install` from the repository
 root. Run `tofu version` there to confirm the selected version. A standalone
 CLI at the same version also works.
 
-Offline checks, also run by CI, need no AWS credentials. The tests in
-`tests/foundry.tftest.hcl` check the plan with a mocked provider, and
-`tests/fixtures/bootstrap.zip` stands in for the controller's zip. The tests
-in `bootstrap/tests` check the deploy role's limits the same way:
+CI runs these checks without AWS credentials. The plan tests in `tests/`
+and `bootstrap/tests/` mock the AWS provider. `tests/fixtures/bootstrap.zip`
+stands in for the controller's zip.
+
+The [policy size test](bootstrap/tests/size.tftest.hcl) uses the AWS
+provider to render policy JSON locally with dummy credentials. It overrides
+every AWS lookup and resource. If you add a lookup or resource to
+`bootstrap/`, add its override to the test too.
 
 ```sh
 tofu fmt -check -recursive infra
@@ -124,9 +128,14 @@ today, reads included (`ec2_read_actions`, `ec2_create_actions` and
 `ec2_change_actions` in `bootstrap/deployer.tf`), and reads user data only
 from Foundry's own instances. A change that adds a new kind of EC2 resource,
 or an argument that needs another call, adds that call there and is applied
-to the bootstrap first. The role's one inline policy is close to IAM's limit
-of 10,240 characters (about 9,600 now), so a change that adds much more
-moves some statements into a managed policy.
+to the bootstrap first.
+
+The [policy size test](bootstrap/tests/size.tftest.hcl) excludes whitespace
+when counting characters. CI fails if the deploy role's single inline
+policy exceeds 9,900 characters. That leaves 340 characters below
+[IAM's limit of 10,240](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html#reference_iam-quotas-entity-length).
+If the policy grows too large, trim it or move statements into a managed
+policy. The permissions boundary has a separate limit of 6,144 characters.
 
 One time, in GitHub, at Settings › Environments, after the repository is
 public:
