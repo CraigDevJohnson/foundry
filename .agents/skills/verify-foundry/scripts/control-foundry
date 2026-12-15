@@ -1475,8 +1475,8 @@ def parser():
                               help='the command Systems Manager says the record is about (default the one it is)')
     stop_command.add_argument('--instance', type=some, action=Once, metavar='ID',
                               help='the instance Systems Manager says it ran on (default the stand-in host)')
-    tag = actions.add_parser('tag', parents=[labelled], help='write one of the host\'s two stop tags by hand')
-    tag.add_argument('key', choices=['foundry:stop-command', 'foundry:stop-requested'])
+    tag = actions.add_parser('tag', parents=[labelled], help='set a stop or connected-user tag on the stand-in host')
+    tag.add_argument('key', choices=['foundry:stop-command', 'foundry:stop-requested', 'foundry:users'])
     tag.add_argument('value', type=some)
     fault = actions.add_parser('fault', parents=[labelled], help='make one AWS operation fail until set to ok')
     fault.add_argument('operation', choices=['DescribeInstances', 'StartInstances', 'CreateTags',

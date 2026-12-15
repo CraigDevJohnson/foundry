@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	// ObserveTimeout bounds one GET /server observation. The site's client
+	// ObserveTimeout bounds one status observation. The site's client
 	// gives up at 7 seconds and its router at 8.
 	ObserveTimeout = 6 * time.Second
 	// ChangeTimeout bounds a whole start or stop: the observation, then the
@@ -68,17 +68,16 @@ type Changer interface {
 	Stop(context.Context) (string, error)
 }
 
-// Handler serves GET /server, POST /server/start, POST /server/stop and GET
-// /healthz. Status, Change and Log are required.
+// Handler serves status, start, stop and health checks.
+// Status, Change and Log are required.
 type Handler struct {
 	Status Observer
 	Change Changer
 	// JoinURL is the join page players open, the configured FOUNDRY_HTTPS_URL.
 	JoinURL string
 	// SiteSession is the start of the site role's session ARN, from
-	// SiteSession. Only a caller whose ARN starts with it has the Member it
-	// names in X-Lobby-Member logged as who asked. Empty trusts no caller's
-	// Member.
+	// SiteSession. Only this site may read admin status or name the
+	// Member who asked for a change. Empty trusts no site.
 	SiteSession string
 	// FunctionName identifies the Lambda that handled a change. Empty for local HTTP.
 	FunctionName string
@@ -100,6 +99,7 @@ func (h *Handler) Router() http.Handler {
 		handle       http.HandlerFunc
 	}{
 		{http.MethodGet, "/server", h.server},
+		{http.MethodGet, "/admin/server", h.adminServer},
 		{http.MethodPost, "/server/start", h.start},
 		{http.MethodPost, "/server/stop", h.stop},
 		{http.MethodGet, "/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }},
@@ -142,7 +142,6 @@ func cleanOnly(next http.Handler) http.Handler {
 	})
 }
 
-// serverStatus is the 200 answer to GET /server.
 type serverStatus struct {
 	State     string `json:"state"`
 	JoinURL   string `json:"join_url"`
@@ -153,15 +152,33 @@ type serverStatus struct {
 
 // checks are the raw observation states, without their reasons.
 type checks struct {
-	Host    string `json:"host"`
-	Agent   string `json:"agent"`
-	Foundry string `json:"foundry"`
-	Stop    string `json:"stop"`
+	Host    string  `json:"host"`
+	Agent   string  `json:"agent"`
+	Foundry string  `json:"foundry"`
+	Stop    string  `json:"stop"`
+	Users   *uint64 `json:"users,omitempty"`
 }
 
-// GET /server: the host's status, or 404 no_server when EC2 has no such
-// instance or it is terminated (for example mid-rebuild).
 func (h *Handler) server(w http.ResponseWriter, r *http.Request) {
+	h.readStatus(w, r, false)
+}
+
+var roleSessionName = regexp.MustCompile(`^[\w+=,.@-]{2,64}$`)
+
+func (h *Handler) signedBySite(r *http.Request) bool {
+	name, ok := strings.CutPrefix(lambdaurl.CallerARN(r.Context()), h.SiteSession)
+	return h.SiteSession != "" && ok && roleSessionName.MatchString(name)
+}
+
+func (h *Handler) adminServer(w http.ResponseWriter, r *http.Request) {
+	if !h.signedBySite(r) {
+		notFound(w, r)
+		return
+	}
+	h.readStatus(w, r, true)
+}
+
+func (h *Handler) readStatus(w http.ResponseWriter, r *http.Request, includeUsers bool) {
 	timeout := h.Timeout
 	if timeout <= 0 {
 		timeout = ObserveTimeout
@@ -176,7 +193,11 @@ func (h *Handler) server(w http.ResponseWriter, r *http.Request) {
 	}
 	state := State(report)
 	h.logReport(r.Context(), report, state)
-	writeJSON(w, http.StatusOK, h.answer(report, state))
+	answer := h.answer(report, state)
+	if includeUsers && state == Ready {
+		answer.Checks.Users = report.Host.Users
+	}
+	writeJSON(w, http.StatusOK, answer)
 }
 
 func noServer(report status.Report) bool {
@@ -319,11 +340,10 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, httpStatus, h.answer(started, state))
 }
 
-// POST /server/stop: shuts Foundry down and powers off a running host, once
-// the Member has confirmed nobody is playing. The controller can't see
-// players, so that confirmation, {"nobody_playing": true}, is required. A
-// host already stopped or stopping, or with a stop under way, is left as it
-// is; one still starting is refused until it is running.
+// POST /server/stop shuts Foundry down and powers off a running host.
+// The Member must confirm {"nobody_playing": true} even at zero users.
+// A host already stopped or stopping, or with a stop under way, is left as
+// it is. A host still starting is refused until it is running.
 func (h *Handler) stop(w http.ResponseWriter, r *http.Request) {
 	who := h.whoAsked(r)
 	if !confirmed(w, r) {

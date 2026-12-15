@@ -32,10 +32,13 @@ locals {
     node_bin           = local.node_bin
     foundry_unit       = local.foundry_unit
     proxy_options      = file("${path.module}/templates/foundry-proxy-options.py")
+    user_sampler       = file("${path.module}/templates/foundry-users.py")
     proxy_setup        = file("${path.module}/templates/foundry-proxy-setup.sh")
     cert_deploy        = file("${path.module}/templates/foundry-cert-deploy.sh")
     data_volume_device = local.data_volume_device
   })
+
+  users_tag = "foundry:users"
 
   # Workloads us-west-2 alerts topic, owned by aws-setup (aws-design §7).
   alerts_topic_arn = "arn:aws:sns:${local.region}:${local.workloads_account_id}:alerts"
@@ -97,6 +100,36 @@ data "aws_iam_policy_document" "host" {
       "arn:aws:ssm:${local.region}:${local.workloads_account_id}:parameter/foundry/*",
     ]
   }
+
+  statement {
+    sid       = "PublishOwnUserCount"
+    actions   = ["ec2:CreateTags"]
+    resources = ["arn:aws:ec2:${local.region}:${local.workloads_account_id}:instance/*"]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "ec2:SourceInstanceARN"
+      values   = ["arn:aws:ec2:${local.region}:${local.workloads_account_id}:instance/&{ec2:InstanceID}"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/project"
+      values   = ["foundry"]
+    }
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "aws:TagKeys"
+      values   = [local.users_tag]
+    }
+
+    condition {
+      test     = "Null"
+      variable = "aws:TagKeys"
+      values   = ["false"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "host" {
@@ -133,7 +166,7 @@ resource "aws_instance" "host" {
   instance_initiated_shutdown_behavior = "stop"
 
   # First-boot setup only; it holds no secrets and never formats a disk.
-  user_data = local.user_data
+  user_data_base64 = base64gzip(local.user_data)
 
   metadata_options {
     http_endpoint               = "enabled"
@@ -160,7 +193,7 @@ resource "aws_instance" "host" {
 
   lifecycle {
     # A rebuild is always a deliberate `tofu plan -replace=aws_instance.host`.
-    ignore_changes = [ami, user_data]
+    ignore_changes = [ami, user_data, user_data_base64]
 
     precondition {
       condition = (
@@ -180,11 +213,12 @@ resource "aws_instance" "host" {
         for script, terminator in {
           "templates/foundry-proxy-options.py" = "PROXY_OPTIONS"
           "templates/foundry-proxy-setup.sh"   = "PROXY"
+          "templates/foundry-users.py"         = "USERS"
           "templates/foundry-cert-deploy.sh"   = "HOOK"
         } :
         endswith(file("${path.module}/${script}"), "\n") && !can(regex("(?m)^${terminator}$", file("${path.module}/${script}")))
       ])
-      error_message = "Each script embedded in templates/user-data.sh must end with a newline and must not contain its own heredoc terminator (PROXY_OPTIONS, PROXY or HOOK) on a line by itself."
+      error_message = "Each script embedded in templates/user-data.sh must end with a newline and must not contain its own heredoc terminator (PROXY_OPTIONS, PROXY, USERS or HOOK) on a line by itself."
     }
   }
 

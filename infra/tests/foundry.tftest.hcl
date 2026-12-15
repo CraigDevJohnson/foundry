@@ -163,6 +163,25 @@ run "host_role_is_least_privilege" {
   }
 
   assert {
+    condition = length(data.aws_iam_policy_document.host.statement) == 2 && anytrue([
+      for s in data.aws_iam_policy_document.host.statement :
+      s.actions == toset(["ec2:CreateTags"]) &&
+      s.resources == toset(["arn:aws:ec2:us-west-2:793680745829:instance/*"]) &&
+      alltrue([
+        for want in [
+          ["ArnEquals", "ec2:SourceInstanceARN", "arn:aws:ec2:us-west-2:793680745829:instance/&{ec2:InstanceID}"],
+          ["StringEquals", "aws:ResourceTag/project", "foundry"],
+          ["ForAllValues:StringEquals", "aws:TagKeys", "foundry:users"],
+          ["Null", "aws:TagKeys", "false"],
+          ] : anytrue([
+            for c in s.condition : c.test == want[0] && c.variable == want[1] && toset(c.values) == toset([want[2]])
+        ])
+      ])
+    ])
+    error_message = "The host may publish only the users tag on its own Foundry instance."
+  }
+
+  assert {
     condition     = one(data.aws_iam_policy_document.host_trust.statement[0].principals).identifiers == toset(["ec2.amazonaws.com"])
     error_message = "The host role must trust only EC2."
   }
@@ -175,6 +194,11 @@ run "host_role_is_least_privilege" {
 
 run "host_instance_settings" {
   command = plan
+
+  assert {
+    condition     = aws_instance.host.user_data_base64 == base64gzip(local.user_data)
+    error_message = "The host must receive the tested cloud-init script as gzip."
+  }
 
   assert {
     condition     = aws_instance.host.instance_type == "t4g.small" && aws_instance.host.ami == "ami-0baa3cf0d687ee495"
@@ -205,41 +229,41 @@ run "host_instance_settings" {
 
   assert {
     condition = alltrue([
-      strcontains(aws_instance.host.user_data, "dnf install -y nodejs24 certbot nginx"),
-      strcontains(aws_instance.host.user_data, "DATA_DEVICE='/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0123456789abcdef0'"),
-      strcontains(aws_instance.host.user_data, "echo \"$DATA_DEVICE /foundry ext4 defaults,nofail 0 2\" >>/etc/fstab"),
-      strcontains(aws_instance.host.user_data, "ExecStart=/usr/bin/node-24 /foundry/foundryvtt/main.js"),
-      strcontains(aws_instance.host.user_data, "OnCalendar=*-*-* 10:00:00 UTC\nPersistent=true\nRandomizedDelaySec=15m\n"),
-      strcontains(aws_instance.host.user_data, "systemctl enable --now certbot-renew.timer"),
-      strcontains(aws_instance.host.user_data, "/etc/letsencrypt/renewal-hooks/deploy/foundry.sh"),
-      strcontains(aws_instance.host.user_data, "\nRestart=on-failure\nRestartSec=5\n"),
+      strcontains(local.user_data, "dnf install -y nodejs24 certbot nginx"),
+      strcontains(local.user_data, "DATA_DEVICE='/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0123456789abcdef0'"),
+      strcontains(local.user_data, "echo \"$DATA_DEVICE /foundry ext4 defaults,nofail 0 2\" >>/etc/fstab"),
+      strcontains(local.user_data, "ExecStart=/usr/bin/node-24 /foundry/foundryvtt/main.js"),
+      strcontains(local.user_data, "OnCalendar=*-*-* 10:00:00 UTC\nPersistent=true\nRandomizedDelaySec=15m\n"),
+      strcontains(local.user_data, "systemctl enable --now certbot-renew.timer"),
+      strcontains(local.user_data, "/etc/letsencrypt/renewal-hooks/deploy/foundry.sh"),
+      strcontains(local.user_data, "\nRestart=on-failure\nRestartSec=5\n"),
       # The reverse proxy (ADR 0008): the setup script is installed and run at
       # first boot, proxies to Foundry's port, and the deploy hook reloads
       # nginx instead of restarting Foundry.
-      strcontains(split("\n/usr/local/sbin/foundry-proxy-setup\n", aws_instance.host.user_data)[0], "cat >/usr/local/sbin/foundry-proxy-options <<'PROXY_OPTIONS'\n${file("templates/foundry-proxy-options.py")}PROXY_OPTIONS\n"),
-      strcontains(aws_instance.host.user_data, "python3 /usr/local/sbin/foundry-proxy-options check \"$options_json\""),
-      strcontains(aws_instance.host.user_data, "cat >/usr/local/sbin/foundry-proxy-setup <<'PROXY'\n${file("templates/foundry-proxy-setup.sh")}PROXY\n"),
-      strcontains(aws_instance.host.user_data, "\n/usr/local/sbin/foundry-proxy-setup\n"),
-      strcontains(aws_instance.host.user_data, "proxy_pass http://127.0.0.1:30000;"),
-      strcontains(aws_instance.host.user_data, "listen 443 ssl;"),
-      strcontains(aws_instance.host.user_data, "proxy_set_header Upgrade \\$http_upgrade;"),
-      strcontains(aws_instance.host.user_data, "location /.well-known/acme-challenge/ {"),
-      strcontains(aws_instance.host.user_data, "cat >/usr/local/sbin/foundry-cert-deploy <<'HOOK'\n${file("templates/foundry-cert-deploy.sh")}HOOK\n"),
-      strcontains(aws_instance.host.user_data, "systemctl reload nginx"),
+      strcontains(split("\n/usr/local/sbin/foundry-proxy-setup\n", local.user_data)[0], "cat >/usr/local/sbin/foundry-proxy-options <<'PROXY_OPTIONS'\n${file("templates/foundry-proxy-options.py")}PROXY_OPTIONS\n"),
+      strcontains(local.user_data, "python3 /usr/local/sbin/foundry-proxy-options check \"$options_json\""),
+      strcontains(local.user_data, "cat >/usr/local/sbin/foundry-proxy-setup <<'PROXY'\n${file("templates/foundry-proxy-setup.sh")}PROXY\n"),
+      strcontains(local.user_data, "\n/usr/local/sbin/foundry-proxy-setup\n"),
+      strcontains(local.user_data, "proxy_pass http://127.0.0.1:30000;"),
+      strcontains(local.user_data, "listen 443 ssl;"),
+      strcontains(local.user_data, "proxy_set_header Upgrade \\$http_upgrade;"),
+      strcontains(local.user_data, "location /.well-known/acme-challenge/ {"),
+      strcontains(local.user_data, "cat >/usr/local/sbin/foundry-cert-deploy <<'HOOK'\n${file("templates/foundry-cert-deploy.sh")}HOOK\n"),
+      strcontains(local.user_data, "systemctl reload nginx"),
     ])
     error_message = "User data must install Node.js 24, certbot and nginx, the fstab entry for the data volume ID, the unit with Restart=on-failure, the timer override that catches up a missed run at boot, the proxy options helper before the proxy setup script (run at first boot, proxying 443 to Foundry's 30000 with WebSocket upgrades and certbot's webroot) and the deploy hook that reloads nginx."
   }
 
   assert {
     condition = !anytrue([
-      strcontains(aws_instance.host.user_data, "ExecStartPre"),
-      strcontains(aws_instance.host.user_data, "mkfs"),
-      can(regex("(?m)\\benable\\b[^\\n]*[[:space:]\"'/]foundry(\\.service)?([^A-Za-z0-9_@.-]|$)", aws_instance.host.user_data)),
-      strcontains(aws_instance.host.user_data, "multi-user.target.wants/foundry.service"),
-      strcontains(aws_instance.host.user_data, "Restart=no"),
-      strcontains(aws_instance.host.user_data, "LABEL=foundry-data /foundry"),
-      strcontains(aws_instance.host.user_data, "systemctl try-restart foundry.service"),
-      strcontains(aws_instance.host.user_data, "Config/foundry.pem"),
+      strcontains(local.user_data, "ExecStartPre"),
+      strcontains(local.user_data, "mkfs"),
+      can(regex("(?m)\\benable\\b[^\\n]*[[:space:]\"'/]foundry(\\.service)?([^A-Za-z0-9_@.-]|$)", local.user_data)),
+      strcontains(local.user_data, "multi-user.target.wants/foundry.service"),
+      strcontains(local.user_data, "Restart=no"),
+      strcontains(local.user_data, "LABEL=foundry-data /foundry"),
+      strcontains(local.user_data, "systemctl try-restart foundry.service"),
+      strcontains(local.user_data, "Config/foundry.pem"),
     ])
     error_message = "User data must not keep the preflight line or Restart=no, mount /foundry by label, format a disk, enable Foundry before the restore, or have the deploy hook restart Foundry or copy the certificate into Config (nginx serves it, ADR 0008)."
   }
@@ -507,6 +531,7 @@ run "host_control_role_is_least_privilege" {
         templatefile("templates/foundry-proxy-apply.sh.tftpl", {
           proxy_options = file("templates/foundry-proxy-options.py")
           proxy_setup   = file("templates/foundry-proxy-setup.sh")
+          user_sampler  = file("templates/foundry-users.py")
           cert_deploy   = file("templates/foundry-cert-deploy.sh")
         })
       ] &&
@@ -590,13 +615,31 @@ run "diagnose_only_reads_host_facts" {
   }
 }
 
+run "host_publishes_only_the_advisory_count" {
+  command = plan
+
+  assert {
+    condition = (
+      strcontains(split("\n/usr/local/sbin/foundry-proxy-setup\n", local.user_data)[0], "cat >/usr/local/sbin/foundry-users <<'USERS'\n${file("templates/foundry-users.py")}USERS\n") &&
+      strcontains(split("\n/usr/local/sbin/foundry-proxy-setup\n", jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.runCommand[0])[0], "install_script /usr/local/sbin/foundry-users <<'FOUNDRY_USERS'\n${file("templates/foundry-users.py")}FOUNDRY_USERS\n") &&
+      alltrue([for line in [
+        "ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/foundry-users $instance_id",
+        "DynamicUser=yes",
+        "OnUnitActiveSec=10s",
+        "systemctl enable --now foundry-users.timer",
+      ] : strcontains(file("templates/foundry-proxy-setup.sh"), "\n${line}\n")])
+    )
+    error_message = "First boot and Proxy must install the same sampler before enabling its unprivileged timer."
+  }
+}
+
 run "boot_certificate_renewal" {
   command = plan
 
   assert {
     condition = alltrue(flatten([
       for script in [
-        aws_instance.host.user_data,
+        local.user_data,
         jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.runCommand[0],
         ] : [
         for expected in [
@@ -620,7 +663,7 @@ run "boot_certificate_renewal" {
   assert {
     condition = !can(regex(
       "(?m)^(After|Before|Requires|Requisite|Wants|BindsTo|PartOf|WantedBy|RequiredBy)=.*\\bfoundry(-cert-boot)?\\.service\\b",
-      aws_instance.host.user_data,
+      local.user_data,
     ))
     error_message = "Foundry must start independently of certificate renewal."
   }

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -394,6 +395,8 @@ func TestRoutes(t *testing.T) {
 		{http.MethodHead, "/healthz", http.StatusNoContent, "", ""},
 		{http.MethodPost, "/healthz", http.StatusMethodNotAllowed, `{"code":"method_not_allowed"}`, "GET, HEAD"},
 		{http.MethodPost, "/server", http.StatusMethodNotAllowed, `{"code":"method_not_allowed"}`, "GET, HEAD"},
+		{http.MethodPost, "/admin/server", http.StatusMethodNotAllowed, `{"code":"method_not_allowed"}`, "GET, HEAD"},
+		{http.MethodGet, "/admin/server", http.StatusNotFound, `{"code":"not_found"}`, ""},
 		{http.MethodDelete, "/server", http.StatusMethodNotAllowed, `{"code":"method_not_allowed"}`, "GET, HEAD"},
 		{http.MethodGet, "/", http.StatusNotFound, `{"code":"not_found"}`, ""},
 		{http.MethodGet, "/nowhere", http.StatusNotFound, `{"code":"not_found"}`, ""},
@@ -423,17 +426,24 @@ func TestRoutes(t *testing.T) {
 // The observation gets at most 6 seconds, or less when the caller has less.
 func TestObservationIsBoundedAtSixSeconds(t *testing.T) {
 	var left time.Duration
-	h, _ := newServer(observeFunc(func(ctx context.Context) status.Report {
+	h, _ := changeServer(observeFunc(func(ctx context.Context) status.Report {
 		deadline, ok := ctx.Deadline()
 		if !ok {
 			t.Error("no deadline")
 		}
 		left = time.Until(deadline)
 		return report("stopped", "not_checked", "not_checked", time.Time{})
-	}))
-	do(h, http.MethodGet, "/server")
-	if left > ObserveTimeout || left < ObserveTimeout-time.Second {
-		t.Fatalf("observation had %v", left)
+	}), &changer{})
+	for _, path := range []string{"/server", "/admin/server"} {
+		left = 0
+		response, err := lambdaurl.Wrap(h)(t.Context(), statusRequest(path, siteSession+"site"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkLambdaResponse(t, response, http.StatusOK, `"state":"stopped"`)
+		if left > ObserveTimeout || left < ObserveTimeout-time.Second {
+			t.Fatalf("%s observation had %v", path, left)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -493,6 +503,109 @@ func functionURLRequest(method, path, body string) events.LambdaFunctionURLReque
 		RequestContext: events.LambdaFunctionURLRequestContext{
 			HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: method, Path: path},
 		},
+	}
+}
+
+func statusRequest(path, caller string) events.LambdaFunctionURLRequest {
+	event := functionURLRequest(http.MethodGet, path, "")
+	if caller != "" {
+		event.RequestContext.Authorizer = &events.LambdaFunctionURLRequestContextAuthorizerDescription{
+			IAM: &events.LambdaFunctionURLRequestContextAuthorizerIAMDescription{UserARN: caller},
+		}
+	}
+	return event
+}
+
+func TestAdminServerRequiresSiteSession(t *testing.T) {
+	h, logs := changeServer(refuse(t), &changer{})
+	for _, caller := range []string{
+		"", siteSession, siteSession + "x", siteSession + "wrong/path", siteSession + "bad name",
+		siteSession + strings.Repeat("a", 65),
+		"arn:aws:sts::123456789012:assumed-role/site-prod-server/site",
+		"arn:aws:sts::123456789012:assumed-role/site-dev-server-copy/site",
+		"arn:aws:sts::999999999999:assumed-role/site-dev-server/site",
+		"arn:aws:sts::123456789012:assumed-role/Operator/operator",
+	} {
+		event := statusRequest("/admin/server", caller)
+		event.Headers["x-lobby-member"] = "private@example.com"
+		event.Headers["x-lobby-admin"] = "true"
+		event.Headers["x-amzn-caller-arn"] = siteSession + "forged"
+		response, err := lambdaurl.Wrap(h)(t.Context(), event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkLambdaResponse(t, response, http.StatusNotFound, `{"code":"not_found"}`)
+	}
+	if strings.Contains(logs.String(), "private@example.com") || strings.Contains(logs.String(), "arn:aws:") {
+		t.Errorf("denied read logged caller: %s", logs)
+	}
+	noSite, _ := newServer(refuse(t))
+	response, err := lambdaurl.Wrap(noSite)(t.Context(), statusRequest("/admin/server", siteSession+"site"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLambdaResponse(t, response, http.StatusNotFound, `{"code":"not_found"}`)
+}
+
+func TestLambdaServerUsers(t *testing.T) {
+	const count = "876543210123"
+	fresh := strconv.FormatInt(now.Unix(), 10) + ":"
+	stale := strconv.FormatInt(now.Add(-31*time.Second).Unix(), 10) + ":"
+	for _, test := range []struct {
+		name, path, tag, page, state, users string
+	}{
+		{"admin", "/admin/server", fresh + count, "responding", Ready, count},
+		{"zero", "/admin/server", fresh + "0", "responding", Ready, "0"},
+		{"player", "/server", fresh + count, "responding", Ready, ""},
+		{"unresponsive", "/admin/server", fresh + count, "unreachable", Unresponsive, ""},
+		{"stale", "/admin/server", stale + count, "responding", Ready, ""},
+		{"invalid", "/admin/server", fresh + count + ":private-world", "responding", Ready, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			observer := service(
+				ec2Func(func(context.Context) (*ec2.DescribeInstancesOutput, error) {
+					out := running(hourAgo)
+					out.Reservations[0].Instances[0].Tags = []ec2types.Tag{
+						{Key: aws.String("foundry:users"), Value: aws.String(test.tag)},
+						{Key: aws.String("world"), Value: aws.String("private-world")},
+					}
+					return out, nil
+				}),
+				ssmFunc(func(context.Context) (*ssm.DescribeInstanceInformationOutput, error) {
+					return &ssm.DescribeInstanceInformationOutput{}, nil
+				}),
+				probeFunc(func(context.Context) status.HTTPSObservation {
+					return status.HTTPSObservation{Observation: status.Observation{State: test.page}}
+				}))
+			h, logs := changeServer(observer, &changer{})
+			event := statusRequest(test.path, siteSession+"site")
+			if test.path == "/server" {
+				event.Headers["x-lobby-admin"] = "true"
+				event.Headers["x-lobby-member"] = "private@example.com"
+				event.RawQueryString = "admin=true&users=true"
+				event.Body = `{"admin":true}`
+			}
+			response, err := lambdaurl.Wrap(h)(t.Context(), event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkLambdaResponse(t, response, http.StatusOK, `"state":"`+test.state+`"`)
+			var answer struct{ Checks map[string]json.RawMessage }
+			if err := json.Unmarshal([]byte(response.Body), &answer); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(answer.Checks["users"]); got != test.users {
+				t.Errorf("users=%q, want %q", got, test.users)
+			}
+			for _, private := range []string{"private-world", "private@example.com", siteSession, test.tag} {
+				if strings.Contains(response.Body, private) || strings.Contains(logs.String(), private) {
+					t.Errorf("private data in response or logs: %q", private)
+				}
+			}
+			if strings.Contains(logs.String(), count) || strings.Contains(logs.String(), "users") || (test.users == "" && strings.Contains(response.Body, count)) {
+				t.Errorf("user count exposed: %s %s", response.Body, logs)
+			}
+		})
 	}
 }
 

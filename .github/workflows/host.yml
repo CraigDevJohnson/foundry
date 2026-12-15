@@ -53,10 +53,13 @@ jobs:
           done
           shellcheck "$root"/*.sh
           python3 tests/check_patch_script.py "$root"
+          python3 tests/check_proxy_status.py "$root"
 
           # The drop-in must supply the timer's only schedule.
           units="$root/etc/systemd/system"
           printf '[Unit]\nDescription=Certbot renewal\n' > "$units/certbot-renew.timer"
           install -Dm755 /usr/bin/true "$root/usr/bin/node-24"
+          install -Dm755 /usr/bin/true "$root/usr/bin/python3"
           systemd-analyze verify --root="$root" --man=no --recursive-errors=no \
-            "$units/foundry.service" "$units/certbot-renew.timer"
+            "$units/foundry.service" "$units/certbot-renew.timer" \
+            "$units/foundry-users.service" "$units/foundry-users.timer"

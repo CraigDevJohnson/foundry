@@ -1,3 +1,5 @@
+import base64
+import gzip
 import json
 import sys
 from pathlib import Path
@@ -25,9 +27,10 @@ def command(document):
     return script
 
 
-def heredoc(script, writer, tag):
+def heredoc(script, writer, tag, *, quoted=True):
     lines = script.splitlines(keepends=True)
-    header = f"{writer} <<'{tag}'\n"
+    marker = f"'{tag}'" if quoted else tag
+    header = f"{writer} <<{marker}\n"
     if lines.count(header) != 1:
         sys.exit(f"Expected one heredoc for {writer}")
     start = lines.index(header) + 1
@@ -43,7 +46,10 @@ def heredoc(script, writer, tag):
 
 def extract(root, plan):
     resources = {r["address"]: r["change"]["after"] for r in plan["resource_changes"]}
-    user_data = resources["aws_instance.host"]["user_data"]
+    compressed = base64.b64decode(resources["aws_instance.host"]["user_data_base64"], validate=True)
+    if len(compressed) > 16 * 1024:
+        sys.exit("EC2 user data exceeds 16 KiB")
+    user_data = gzip.decompress(compressed).decode("utf-8")
     (root / "user-data").write_text(user_data)
     units = root / "etc/systemd/system"
     for name, tag in [
@@ -64,12 +70,14 @@ def extract(root, plan):
     (root / "standalone-shutdown.sh").write_text(command(resources["aws_ssm_document.shutdown"]))
     shutdown = heredoc(stop, 'if ! cat >"$shutdown"', "FOUNDRY_SHUTDOWN_SCRIPT")
     (root / "shutdown.sh").write_text(shutdown)
-    for name, tag in [
-        ("foundry-proxy-setup", "FOUNDRY_PROXY_SETUP"),
-        ("foundry-cert-deploy", "FOUNDRY_CERT_DEPLOY"),
-    ]:
-        script = heredoc(proxy, f"install_script /usr/local/sbin/{name}", tag)
-        (root / f"{name}.sh").write_text(script)
+    setup = heredoc(proxy, "install_script /usr/local/sbin/foundry-proxy-setup", "FOUNDRY_PROXY_SETUP")
+    hook = heredoc(proxy, "install_script /usr/local/sbin/foundry-cert-deploy", "FOUNDRY_CERT_DEPLOY")
+    (root / "foundry-proxy-setup.sh").write_text(setup)
+    (root / "foundry-cert-deploy.sh").write_text(hook)
+    service = heredoc(setup, "install_users_unit foundry-users.service", "SERVICE", quoted=False)
+    timer = heredoc(setup, "install_users_unit foundry-users.timer", "TIMER")
+    (units / "foundry-users.service").write_text(service.replace("$instance_id", "i-0123456789abcdef0"))
+    (units / "foundry-users.timer").write_text(timer)
 
 
 if __name__ == "__main__":

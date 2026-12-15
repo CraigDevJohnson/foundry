@@ -98,6 +98,10 @@ cat >/usr/local/sbin/foundry-proxy-options <<'PROXY_OPTIONS'
 ${chomp(proxy_options)}
 PROXY_OPTIONS
 chmod 0755 /usr/local/sbin/foundry-proxy-options
+cat >/usr/local/sbin/foundry-users <<'USERS'
+${chomp(user_sampler)}
+USERS
+chmod 0755 /usr/local/sbin/foundry-users
 cat >/usr/local/sbin/foundry-proxy-setup <<'PROXY'
 ${chomp(proxy_setup)}
 PROXY

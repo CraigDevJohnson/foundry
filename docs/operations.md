@@ -316,14 +316,54 @@ It can change the host. Its fixed expiry check passes for any certificate
 that expires after 2026-11-17. To verify a new renewal, use the OpenSSL
 command above to compare the expiry dates before and after renewal.
 
+## Connected users
+
+Check with the group before stopping Foundry, even when the count is zero.
+A GM can be preparing to play while logged out. The count is advisory and
+never triggers a stop.
+
+Every ten seconds, `foundry-users.timer` runs an unprivileged
+[sampler](../infra/templates/foundry-users.py). It reads
+`http://127.0.0.1:30000/api/status` on the host. nginx returns 404 for
+that path on both public ports. Leave the raw response on the host.
+
+The sampler writes one EC2 tag, `foundry:users`, on its own instance.
+The value is `<Unix seconds>:<count>` for a valid active world or
+`unknown` if the read fails, exceeds two seconds or 64 KiB, or lacks
+a valid count. A failed write can leave the last tag in place. The
+[admin route](status-api.md#get-adminserver) accepts it for at most
+30 seconds. Anyone with AWS access to the instance tags or corresponding
+audit records may see these numbers. No names or game identifiers are sent.
+
+To enable this on an existing host, follow these steps in order.
+
+1. Have Craig review and apply only the `aws_iam_role_policy.host` change
+   by hand. The new permission allows the host to set only its own
+   `foundry:users` tag. Check the plan for unrelated changes first.
+2. Run [Deploy](../infra/README.md#the-deploy-role) to update the controllers
+   and the `foundry-proxy-setup` document. Keep rebuild off.
+3. With nobody playing or preparing, run [Host control **proxy**](#the-reverse-proxy)
+   once to install the sampler, timer and proxy rule. First boot also
+   installs them on a rebuilt host.
+4. Once [The Lobby #264](https://github.com/CraigDevJohnson/the-lobby/issues/264)
+   uses the admin route, compare the count with a known connection in an
+   open world. After logout, leave the world open and check for zero.
+   Verify that the player response omits `users` in both cases.
+
+If the count stays unknown, check `systemctl list-timers foundry-users.timer`
+and `systemctl show foundry-users.service -p Result` on the host. A successful
+run can publish `unknown` while the world loads. Keep the raw status and
+instance tags out of shared logs.
+
 ## The reverse proxy
 
 nginx on the host is how players reach Foundry without a port
 ([ADR 0008](adr/0008-serve-foundry-on-443-through-nginx-on-the-host.md)):
 `https://foundry.craigdevjohnson.com` on 443 goes to Foundry on
-`127.0.0.1:30000`, WebSocket upgrades included, and `http://` on 80 redirects
-there. The security group opens 80 and 443 only, so 30000 is reached from the
-host alone. `/usr/local/sbin/foundry-proxy-setup`
+`127.0.0.1:30000`, WebSocket upgrades included. Port 80 serves the certificate
+challenge and redirects public routes to HTTPS. Both ports deny
+[`/api/status`](#connected-users). The security group opens 80 and 443 only,
+so port 30000 is reached from the host alone. `/usr/local/sbin/foundry-proxy-setup`
 ([infra/templates/foundry-proxy-setup.sh](../infra/templates/foundry-proxy-setup.sh))
 writes `/etc/nginx/nginx.conf`, `/etc/nginx/conf.d/foundry-http.conf` and,
 once the certificate exists, `/etc/nginx/conf.d/foundry-https.conf`; running

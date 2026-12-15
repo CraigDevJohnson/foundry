@@ -72,8 +72,7 @@ URL, AWS role or command: those come only from the function's configuration.
 - `started_at`: when EC2 last started the host (its `LaunchTime`), only while
   EC2 reports `pending` or `running` and gives a time. Left out otherwise.
 - `checked_at`: when the observation finished.
-- `checks`: the three raw observations, for the operator and the page's detail
-  line:
+- `checks` contains four observations about the host.
 
   | Check | Values | Meaning |
   | --- | --- | --- |
@@ -91,6 +90,32 @@ page content, instance IDs and IP addresses are never in an answer.
 
 `404` with `{"code": "no_server"}` when EC2 reports the configured instance
 `terminated` or does not find it, for example in the middle of a rebuild.
+
+## `GET /admin/server`
+
+This route answers like `GET /server` with one optional field. On a
+`ready` host, `checks.users` is the number of users connected to the active
+world, including the GM. For example, `"users": 0` means the host observed
+zero connections. If the field is absent, show the count as unknown and
+discard any previous value. Never use the count to decide whether to stop.
+
+Only the configured site's IAM role session can read this route. The
+controller checks the Function URL's verified caller before observing the
+host. Other callers that reach the handler, including the local listener,
+get `404` with `{"code":"not_found"}`. Request headers cannot grant access.
+
+[The Lobby #264](https://github.com/CraigDevJohnson/the-lobby/issues/264)
+can switch `GET /api/foundry/admin/server` to this route after verifying
+the Member's `foundry-admin` grant. Keep `GET /api/foundry/server` on
+`GET /server` for everyone. The player response, start and stop responses,
+and controller logs always omit the count.
+
+The [host sampler](operations.md#connected-users) checks for a non-negative
+JSON integer up to `9007199254740991`, the largest safe integer in JavaScript.
+The controller uses the tag from its existing EC2 read. It omits readings
+from before this launch, in the future or more than 30 seconds old when
+the observation finishes. It also omits missing or invalid readings. The
+count never changes `state` or adds a request to the six-second observation.
 
 ## `POST /server/start`
 
@@ -122,8 +147,9 @@ that record says, even when Systems Manager no longer keeps it.
 
 ## `POST /server/stop`
 
-Shuts Foundry down and powers the host off. The controller can't see who is
-playing, so the body must be the Member's confirmation that nobody is:
+Shuts Foundry down and powers the host off. A connection count cannot
+establish that everyone has finished. The Member must confirm nobody is
+playing on every stop request, even when the count is zero.
 
 ```json
 {"nobody_playing": true}
@@ -198,7 +224,7 @@ stop refused for its missing confirmation is logged too, with the outcome
 - An unknown path answers `404` with `{"code": "not_found"}`.
 - A known path asked with another method answers `405` with
   `{"code": "method_not_allowed"}` and an `Allow` header: `GET, HEAD` for
-  `/server` and `/healthz`, `POST` for `/server/start` and `/server/stop`.
+  `/server`, `/admin/server` and `/healthz`, `POST` for `/server/start` and `/server/stop`.
   `HEAD` is answered like `GET`, without the body.
 
 Every answer carries `Cache-Control: no-store`, and every JSON body

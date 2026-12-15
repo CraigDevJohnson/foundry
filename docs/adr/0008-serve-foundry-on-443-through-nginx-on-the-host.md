@@ -5,6 +5,9 @@ date: 2026-10-30
 
 # Serve Foundry on 443 through nginx on the host
 
+> **Exception for status reads.** Both ports return 404 for `/api/status`
+> to keep the [raw status](../operations.md#connected-users) on the host.
+
 Players open `https://foundry.craigdevjohnson.com`, with no port. nginx on
 the host answers port 443, ends TLS with the Let's Encrypt certificate certbot
 already keeps, and hands each request, WebSocket upgrades included, to the
