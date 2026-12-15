@@ -549,8 +549,9 @@ run "only_host_control_can_back_up_foundry" {
       for s in data.aws_iam_policy_document.boundary.statement :
       s.actions == toset(["ec2:CreateTags"]) && s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"]) &&
       anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "ec2:CreateAction" && toset(c.values) == toset(["CreateSnapshots"])]) &&
+      anytrue([for c in s.condition : c.test == "Null" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["false"])]) &&
       anytrue([for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["Name", "project", "foundry-request"])])
     ])
-    error_message = "Host control must be able to inspect backups and apply only the expected tags at creation."
+    error_message = "Host control must be able to inspect backups and tag them only at creation with a nonempty list of permitted keys."
   }
 }

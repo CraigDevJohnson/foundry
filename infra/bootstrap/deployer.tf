@@ -247,6 +247,12 @@ data "aws_iam_policy_document" "boundary" {
       variable = "aws:TagKeys"
       values   = ["Name", "project", "foundry-request"]
     }
+
+    condition {
+      test     = "Null"
+      variable = "aws:TagKeys"
+      values   = ["false"]
+    }
   }
 
   statement {

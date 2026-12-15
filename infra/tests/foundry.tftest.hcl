@@ -469,10 +469,11 @@ run "host_control_role_is_least_privilege" {
       (!contains(s.actions, "ec2:CreateTags") || (
         s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"]) &&
         anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "ec2:CreateAction" && toset(c.values) == toset(["CreateSnapshots"])]) &&
+        anytrue([for c in s.condition : c.test == "Null" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["false"])]) &&
         anytrue([for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["Name", "project", "foundry-request"])])
       ))
     ])
-    error_message = "Snapshot creation needs the request ID. Tags are limited to that ID and the volume tags during CreateSnapshots only."
+    error_message = "Snapshot creation needs the request ID. Tagging requires a nonempty list of permitted keys during CreateSnapshots."
   }
 
   assert {

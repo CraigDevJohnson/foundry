@@ -206,6 +206,12 @@ data "aws_iam_policy_document" "host_control" {
       variable = "aws:TagKeys"
       values   = ["Name", "project", "foundry-request"]
     }
+
+    condition {
+      test     = "Null"
+      variable = "aws:TagKeys"
+      values   = ["false"]
+    }
   }
 
   statement {

@@ -444,7 +444,8 @@ available. Foundry core, game systems and modules are separate upgrades.
 
 1. Pick a [numbered AL2023 release](https://docs.aws.amazon.com/linux/al2023/release-notes/document-history.html)
    and review the change to `host_os_release` in [variables.tf](../infra/variables.tf)
-   in a PR. Review the release notes for Node.js, nginx and kernel changes.
+   in a PR. Use the three-part `system-release` RPM version, omitting the
+   AMI build suffix. Review the release notes for Node.js, nginx and kernel changes.
    Follow the [rollout order](../infra/README.md#rolling-out-host-patching).
    Host control runs the deployed document. It cannot accept a release number.
 2. Reserve a maintenance window outside play and preparation. Keep everyone
@@ -477,6 +478,12 @@ available. Foundry core, game systems and modules are separate upgrades.
    [Diagnose](#diagnose-the-host) for Foundry, Node.js and nginx health.
    Keep the pair until verification passes. If nobody will play now,
    end the session again. Release the snapshots separately when ready.
+
+The [Systems Manager execution timeout](https://docs.aws.amazon.com/systems-manager/latest/userguide/monitor-commands.html)
+is 20 minutes for shutdown, upgrade and reporting together. The workflow
+allows an hour for the whole operation, including backup, boot and power-off.
+If the command times out, treat the package transaction as incomplete until
+you have checked its history and the installed release.
 
 **If the run fails or is interrupted**, check the host state and the
 Systems Manager command history before retrying. A lost response can

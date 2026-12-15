@@ -237,8 +237,17 @@ also updates both. While that apply runs, the page reports no server.
 ## Rolling out host patching
 
 Merging a release change never runs a patch. Before the first
-[manual OS patch](../docs/operations.md#patch-amazon-linux), Craig needs
-to review and apply the infrastructure in this order.
+[manual OS patch](../docs/operations.md#patch-amazon-linux), check both
+source volumes. The backup copies their tags. The tagging grant requires
+tag keys and permits only `Name`, `project` and `foundry-request`. Extra
+copied tags can cause a refusal. Confirm the expected `aws/ebs` encryption
+key. If either volume uses a customer managed key, review its key policy
+before patching. Host control has no direct KMS grant.
+
+The offline tests check the policy documents. They cannot establish live
+authorization. Review the rendered policies with
+[IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html)
+before attachment. Craig applies the infrastructure in this order.
 
 1. Apply [`infra/bootstrap`](#the-deploy-role) by hand. For this change,
    expect only an update to `foundry-workload-boundary`. Its new snapshot
