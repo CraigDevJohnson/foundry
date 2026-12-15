@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,9 +17,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
-	"github.com/awslabs/aws-lambda-go-api-proxy/httpadapter"
 
 	"github.com/CraigDevJohnson/foundry/internal/control"
+	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
 	"github.com/CraigDevJohnson/foundry/internal/status"
 )
 
@@ -453,25 +454,61 @@ func TestChangesAreBounded(t *testing.T) {
 	}
 }
 
+func TestLambdaChanges(t *testing.T) {
+	stopped := fixed(report("stopped", "not_checked", "not_checked", hourAgo))
+	for _, test := range []struct {
+		path, body    string
+		observer      Observer
+		code          int
+		want          string
+		starts, stops int
+	}{
+		{"/server/start", "ignored", stopped, http.StatusAccepted, `"state":"starting"`, 1, 0},
+		{"/server/stop", confirmation, fixed(readyHost), http.StatusAccepted, `"state":"stopping"`, 0, 1},
+		{"/server/stop", "{}", refuse(t), http.StatusBadRequest, `"code":"confirmation_required"`, 0, 0},
+	} {
+		for _, encoded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("POST %s/%d/base64=%t", test.path, test.code, encoded), func(t *testing.T) {
+				change := &changer{}
+				h, _ := changeServer(test.observer, change)
+				event := functionURLRequest(http.MethodPost, test.path, test.body)
+				if encoded {
+					event.IsBase64Encoded = true
+					event.Body = base64.StdEncoding.EncodeToString([]byte(test.body))
+				}
+				response, err := lambdaurl.Wrap(h)(context.Background(), event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkLambdaResponse(t, response, test.code, test.want)
+				if starts, stops := change.counts(); starts != test.starts || stops != test.stops {
+					t.Errorf("starts=%d stops=%d, want %d and %d", starts, stops, test.starts, test.stops)
+				}
+			})
+		}
+	}
+}
+
+func TestLambdaRejectsInvalidBase64BeforeHandling(t *testing.T) {
+	h, logs := newServer(refuse(t))
+	event := functionURLRequest(http.MethodPost, "/server/stop", base64.StdEncoding.EncodeToString([]byte(confirmation))+"!")
+	event.IsBase64Encoded = true
+	if _, err := lambdaurl.Wrap(h)(context.Background(), event); err == nil || logs.Len() != 0 {
+		t.Errorf("invalid base64 reached the controller or returned no error: err=%v logs=%s", err, logs)
+	}
+}
+
 // Who asked is the caller AWS verified. The Member the site names is logged
 // only when that caller is the site's own role, and only as a plain address.
 func TestWhoAskedIsLogged(t *testing.T) {
-	event := func(caller, member string) events.APIGatewayV2HTTPRequest {
-		e := events.APIGatewayV2HTTPRequest{
-			Version: "2.0",
-			RawPath: "/server/stop",
-			Body:    confirmation,
-			Headers: map[string]string{"content-type": "application/json"},
-			RequestContext: events.APIGatewayV2HTTPRequestContext{
-				HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: http.MethodPost, Path: "/server/stop"},
-			},
-		}
+	event := func(caller, member string) events.LambdaFunctionURLRequest {
+		e := functionURLRequest(http.MethodPost, "/server/stop", confirmation)
 		if member != "" {
 			e.Headers["x-lobby-member"] = member
 		}
 		if caller != "" {
-			e.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
-				IAM: &events.APIGatewayV2HTTPRequestContextAuthorizerIAMDescription{UserARN: caller},
+			e.RequestContext.Authorizer = &events.LambdaFunctionURLRequestContextAuthorizerDescription{
+				IAM: &events.LambdaFunctionURLRequestContextAuthorizerIAMDescription{UserARN: caller},
 			}
 		}
 		return e
@@ -482,6 +519,8 @@ func TestWhoAskedIsLogged(t *testing.T) {
 	}{
 		{"the site", siteSession + "1760400000000", "member@example.com",
 			[]string{`"caller":"` + siteSession + `1760400000000"`, `"member":"member@example.com"`}, nil},
+		{"the site with repeated headers", siteSession + "1", "member@example.com, another@example.com",
+			[]string{`"member":"member@example.com"`}, []string{"another@example.com"}},
 		{"the site with a strange header", siteSession + "1", "two@at@example.com",
 			[]string{`"member":"unreadable"`}, []string{"two@at"}},
 		{"the site without a Member", siteSession + "1", "",
@@ -497,7 +536,7 @@ func TestWhoAskedIsLogged(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h, logs := changeServer(fixed(readyHost), &changer{})
-			response, err := httpadapter.NewV2(h).ProxyWithContext(context.Background(), event(test.caller, test.member))
+			response, err := lambdaurl.Wrap(h)(context.Background(), event(test.caller, test.member))
 			if err != nil || response.StatusCode != http.StatusAccepted {
 				t.Fatalf("%v %d %s", err, response.StatusCode, response.Body)
 			}
@@ -518,7 +557,7 @@ func TestWhoAskedIsLogged(t *testing.T) {
 	h, logs := changeServer(fixed(readyHost), &changer{})
 	read := event(siteSession+"1", "member@example.com")
 	read.RawPath, read.RequestContext.HTTP.Method, read.RequestContext.HTTP.Path = "/server", http.MethodGet, "/server"
-	if _, err := httpadapter.NewV2(h).ProxyWithContext(context.Background(), read); err != nil {
+	if _, err := lambdaurl.Wrap(h)(context.Background(), read); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(logs.String(), "member@example.com") || strings.Contains(logs.String(), siteSession) {

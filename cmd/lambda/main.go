@@ -20,10 +20,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/awslabs/aws-lambda-go-api-proxy/httpadapter"
 
 	"github.com/CraigDevJohnson/foundry/internal/api"
 	"github.com/CraigDevJohnson/foundry/internal/control"
+	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
 	"github.com/CraigDevJohnson/foundry/internal/status"
 )
 
@@ -37,7 +37,7 @@ func main() {
 	}
 
 	if os.Getenv("AWS_LAMBDA_RUNTIME_API") != "" {
-		lambda.Start(httpadapter.NewV2(handler).ProxyWithContext)
+		lambda.Start(lambdaurl.Wrap(handler))
 		return
 	}
 	addr, err := listenAddr(os.Getenv)

@@ -20,8 +20,8 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
-	"github.com/awslabs/aws-lambda-go-api-proxy/httpadapter"
 
+	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
 	"github.com/CraigDevJohnson/foundry/internal/status"
 )
 
@@ -484,37 +484,57 @@ func TestSlowProvidersStillAnswerInTime(t *testing.T) {
 	}
 }
 
+func functionURLRequest(method, path, body string) events.LambdaFunctionURLRequest {
+	return events.LambdaFunctionURLRequest{
+		Version: "2.0",
+		RawPath: path,
+		Body:    body,
+		Headers: map[string]string{"content-type": "application/json"},
+		RequestContext: events.LambdaFunctionURLRequestContext{
+			HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: method, Path: path},
+		},
+	}
+}
+
+func checkLambdaResponse(t *testing.T, response events.LambdaFunctionURLResponse, code int, body string) {
+	t.Helper()
+	if response.StatusCode != code || response.IsBase64Encoded || response.Headers["Cache-Control"] != "no-store" {
+		t.Errorf("want status %d, plain body and no-store, got %+v", code, response)
+	}
+	if code == http.StatusNoContent {
+		if response.Body != "" {
+			t.Errorf("unexpected body %q", response.Body)
+		}
+	} else if response.Headers["Content-Type"] != "application/json" || !strings.Contains(response.Body, body) {
+		t.Errorf("want JSON containing %s, got %+v", body, response)
+	}
+}
+
 // The same routes answer through the Lambda adapter main.go uses, given a
 // Function URL event (payload format 2.0).
 func TestLambdaAdapter(t *testing.T) {
 	h, _ := newServer(fixed(report("running", "online", "responding", now.Add(-time.Hour))))
-	adapter := httpadapter.NewV2(h)
-	event := func(method, path string) events.APIGatewayV2HTTPRequest {
-		return events.APIGatewayV2HTTPRequest{
-			Version: "2.0",
-			RawPath: path,
-			Headers: map[string]string{"x-lobby-member": "member@example.com"},
-			RequestContext: events.APIGatewayV2HTTPRequestContext{
-				HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: method, Path: path},
-			},
-		}
-	}
+	adapter := lambdaurl.Wrap(h)
 	for _, test := range []struct {
 		method, path string
 		code         int
-		body         string
+		body, allow  string
 	}{
-		{http.MethodGet, "/server", http.StatusOK, `"state":"ready"`},
-		{http.MethodGet, "/healthz", http.StatusNoContent, ""},
-		{http.MethodPost, "/server", http.StatusMethodNotAllowed, `"code":"method_not_allowed"`},
-		{http.MethodGet, "/", http.StatusNotFound, `"code":"not_found"`},
+		{http.MethodGet, "/server", http.StatusOK, `"state":"ready"`, ""},
+		{http.MethodGet, "/healthz", http.StatusNoContent, "", ""},
+		{http.MethodPost, "/server", http.StatusMethodNotAllowed, `"code":"method_not_allowed"`, "GET, HEAD"},
+		{http.MethodGet, "/", http.StatusNotFound, `"code":"not_found"`, ""},
+		{http.MethodGet, "//server", http.StatusNotFound, `"code":"not_found"`, ""},
 	} {
-		response, err := adapter.ProxyWithContext(context.Background(), event(test.method, test.path))
+		event := functionURLRequest(test.method, test.path, "")
+		event.Headers["x-lobby-member"] = "member@example.com"
+		response, err := adapter(context.Background(), event)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if response.StatusCode != test.code || !strings.Contains(response.Body, test.body) || response.Headers["Cache-Control"] != "no-store" {
-			t.Errorf("%s %s: %d %v %s", test.method, test.path, response.StatusCode, response.Headers, response.Body)
+		checkLambdaResponse(t, response, test.code, test.body)
+		if allow := response.Headers["Allow"]; allow != test.allow {
+			t.Errorf("%s %s: Allow=%q, want %q", test.method, test.path, allow, test.allow)
 		}
 	}
 }
