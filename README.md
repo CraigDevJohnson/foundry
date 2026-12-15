@@ -35,7 +35,8 @@ operating policy and backend architecture. The ADRs below record later changes.
   not required.
 - Schedule disruptive maintenance outside play.
 - Take a manual snapshot of both volumes before upgrades (`task host:snapshot`).
-  Upgrade automation itself has not been selected for the first release.
+  The manual [OS patch action](docs/operations.md#patch-amazon-linux)
+  takes this snapshot pair itself. Foundry upgrades remain separate.
 - Protect completed sessions with the scheduled snapshots: a finished session
   is in the next daily snapshot, up to about 24 hours later. Loss of progress
   since the last snapshot is acceptable if storage fails; recover with the

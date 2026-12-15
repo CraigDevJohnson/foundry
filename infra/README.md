@@ -15,7 +15,7 @@ restores and the license) is in [docs/operations.md](../docs/operations.md).
 | `network.tf` | Default VPC, its default subnet in AZ ID `usw2-az2` (us-west-2a in workloads), and the `foundry` security group: 80/tcp and 443/tcp from `0.0.0.0/0` (nginx, [ADR 0008](../docs/adr/0008-serve-foundry-on-443-through-nginx-on-the-host.md)), all IPv4 egress, no SSH and no 30000 |
 | `host.tf` | The workloads host: `foundry-host` role (SSM default instance policy, `ssm:GetParameter*` on `parameter/foundry` and `parameter/foundry/*` only, no KMS; exclusive lists for both managed and inline policies) and instance profile, the t4g.small instance (IMDSv2, no key pair, encrypted 10 GiB gp3 root), the 20 GiB `foundry-data` volume with `prevent_destroy`, the Elastic IP with `prevent_destroy`, and [alarms](../docs/operations.md#alerts) for failed status checks (D18) and a long-running host |
 | `backups.tf` | To preserve a recovery point from before the last session through long breaks, the policy uses `foundry-dlm` to keep 7 daily snapshots (10:00 UTC), 4 weekly (Sunday at 11:00 UTC) and 6 monthly (first of the month at 12:00 UTC) per volume tagged `project=foundry`. The [`foundry-snapshots-missing` alarm](../docs/operations.md#alerts) counts completions across all schedules. |
-| `ci.tf` | Sets the inline policy of `foundry-host-control-ci`. The role can describe instances, start and stop this host, and send three parameterless SSM documents to it. `foundry-shutdown` checks for a clean stop, `foundry-proxy-setup` installs the proxy scripts ([ADR 0008](../docs/adr/0008-serve-foundry-on-443-through-nginx-on-the-host.md)), and [`foundry-diagnose`](../docs/operations.md#diagnose-the-host) reports fixed host facts. A `removed` block hands the role to `bootstrap/` without deleting it |
+| `ci.tf` | Sets the inline policy of `foundry-host-control-ci`. The role can inspect and back up this host, start and stop it, and send four parameterless SSM commands to it. These are `foundry-shutdown`, `foundry-proxy-setup`, [`foundry-diagnose`](../docs/operations.md#diagnose-the-host) and [`foundry-patch`](../docs/operations.md#patch-amazon-linux). A `removed` block hands the role to `bootstrap/` without deleting it |
 | `controller.tf` | The controller The Lobby's Foundry Tool calls ([ADR 0005](../docs/adr/0005-the-lobby-calls-the-controller-through-a-function-url.md), [ADR 0006](../docs/adr/0006-the-lobby-starts-and-stops-the-host.md)), once per site environment: the `foundry-<env>-controller` Lambda (Go, provided.al2023, arm64) with its log group (30 days), the inline policy of its role, which `bootstrap/` makes inside `foundry-workload-boundary` (own log streams; `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation` and `ssm:GetCommandInvocation`; `ec2:StartInstances` on the host; `ssm:SendCommand` of `foundry-stop` to the host; `ec2:CreateTags` on the host for the two stop tags only; exclusive lists for both managed and inline policies), an `AWS_IAM` Function URL granted only to `site-<env>-server`, and [alarms](../docs/operations.md#alerts) for Lambda errors and failed start or stop operations. Shared by both: the parameterless `foundry-stop` document (`templates/foundry-stop.sh.tftpl`: it runs `templates/foundry-shutdown.sh` from a file of its own, then `templates/foundry-power-off.sh` only if the shutdown exits 0) and the `foundry-stop-failed` EventBridge rule, which sends a failed, timed-out or cancelled stop to the same topic. A `removed` block forgets the controllers' roles without deleting them, for `bootstrap/` to adopt, if an earlier apply of this root made them |
 | `templates/` | The shutdown script, the read-only report (`foundry_diagnose.py`) and first-boot user data (no secrets, never formats a disk). First boot installs the reverse proxy setup script (`foundry-proxy-setup.sh`), its options helper (`foundry-proxy-options.py`), and the certbot deploy hook (reloads nginx). The `foundry-proxy-setup` document's script (`foundry-proxy-apply.sh.tftpl`) carries all three to a built host |
 | `outputs.tf` | Instance, Elastic IP, root volume, data volume, Availability Zone and security group IDs for the runbook, and the controller's URLs and function ARNs per site environment for the-lobby |
@@ -234,9 +234,36 @@ Lambda refuses a grant to a role it can't find.
 The functions take the instance ID from `aws_instance.host`, so a rebuild plan
 also updates both. While that apply runs, the page reports no server.
 
+## Rolling out host patching
+
+Merging a release change never runs a patch. Before the first
+[manual OS patch](../docs/operations.md#patch-amazon-linux), Craig needs
+to review and apply the infrastructure in this order.
+
+1. Apply [`infra/bootstrap`](#the-deploy-role) by hand. For this change,
+   expect only an update to `foundry-workload-boundary`. Its new snapshot
+   statements require the Host control role as the principal. The
+   controllers, deploy role and OIDC trust need no new permissions.
+2. Run Deploy in plan mode on `main`. Check for the parameterless
+   `foundry-patch` document, the shared stop lock in `foundry-shutdown`,
+   and an update to the Host control inline policy. Inspect the release
+   and both source volume IDs. The policy
+   allows regional volume and snapshot reads, `CreateSnapshots` for the
+   host and its current volumes, and snapshot tagging only during that
+   request. It cannot delete or share snapshots. Stop if the plan would
+   replace the instance or a volume. Resolve unrelated by-hand changes
+   such as a pending DLM policy update before the apply.
+3. Approve the matching Deploy apply. For later release-only changes,
+   update `host_os_release` in [variables.tf](variables.tf), review and
+   deploy the new document, then run the patch in a maintenance window.
+   The pin selects a package repository. It does not replace the AMI or
+   say which packages the instance has installed.
+
 ## Manual snapshot before upgrades
 
 Before an upgrade, end the session and wait for the host to stop.
+The OS patch task takes this backup itself. For other upgrades, run it
+separately.
 An agent needs Craig's approval to take the manual backup.
 
 ```sh

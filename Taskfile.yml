@@ -197,12 +197,14 @@ tasks:
 
       Creating snapshots changes AWS. An agent needs Craig's approval for
       this backup. See docs/operations.md#snapshot-before-an-upgrade.
-    vars:
+    vars: &host-id
       INSTANCE_ID:
         sh: '{{.FIND_HOST}}'
     preconditions: *one-host
     cmds:
-      - python3 scripts/host-snapshot.py --region {{.AWS_REGION}} create --instance-id {{.INSTANCE_ID}}
+      - >-
+        python3 scripts/host-snapshot.py --region {{.AWS_REGION}} create --instance-id {{.INSTANCE_ID}}
+        {{if .RECHECK_STOPPED}}--recheck-stopped{{end}}
 
   host:snapshot:inspect:
     desc: Check a pre-upgrade backup by request ID without changing AWS
@@ -215,6 +217,58 @@ tasks:
       request before taking another backup.
     cmds:
       - python3 scripts/host-snapshot.py --region {{.AWS_REGION}} inspect {{.CLI_ARGS}}
+
+  host:patch:
+    desc: Back up the stopped host and patch its operating system
+    summary: |
+      End the session first. Confirm that nobody is playing or preparing.
+
+        task host:patch -- --nobody-playing
+
+      This creates two snapshots and starts the host for maintenance.
+      The deployed foundry-patch document selects the release and shuts
+      down the host on success. Check the host before retrying a failure.
+    requires:
+      vars:
+        - name: CLI_ARGS
+          enum: ['--nobody-playing']
+    cmds:
+      - task: host:patch-stopped
+
+  host:patch-stopped:
+    internal: true
+    vars: *host-id
+    preconditions: *one-host
+    cmds:
+      - task: host:snapshot
+        vars:
+          FIND_HOST: 'echo {{.INSTANCE_ID}}'
+          RECHECK_STOPPED: 'true'
+      - cmd: |
+          # Task caches dynamic variables. Check the tags again after the wait.
+          current=$({{.FIND_HOST}}) || exit 1
+          if [ "$current" != '{{.INSTANCE_ID}}' ]; then
+            echo 'The host changed during the backup. Refusing to start it.' >&2
+            exit 1
+          fi
+          started=$(AWS_MAX_ATTEMPTS=1 aws ec2 start-instances --region {{.AWS_REGION}} \
+            --instance-ids {{.INSTANCE_ID}} \
+            --query 'StartingInstances[].[InstanceId,PreviousState.Name,CurrentState.Name]' --output text) || exit 1
+          if [ "$started" != "$(printf '%s\tstopped\tpending' '{{.INSTANCE_ID}}')" ]; then
+            echo 'Could not confirm our start. Check the host before retrying.' >&2
+            exit 1
+          fi
+          aws ec2 wait instance-running --region {{.AWS_REGION}} --instance-ids {{.INSTANCE_ID}}
+        silent: true
+      - task: host:run-document
+        vars:
+          INSTANCE_ID: '{{.INSTANCE_ID}}'
+          DOCUMENT: foundry-patch
+          COMMENT: Patch the Foundry host operating system
+          WAIT_TRIES: '276' # 2 minutes for delivery, 20 for execution and 1 for the final status
+          FAILURE: check the host and command before retrying
+      - aws ec2 wait instance-stopped --region {{.AWS_REGION}} --instance-ids {{.INSTANCE_ID}}
+      - echo 'Host {{.INSTANCE_ID}} is stopped'
 
   host:proxy:
     desc: Set up the reverse proxy on the host with the foundry-proxy-setup document, then check https://foundry.craigdevjohnson.com
@@ -302,11 +356,18 @@ tasks:
           # A host that has just booted may not have registered with SSM yet,
           # which SendCommand reports as InvalidInstanceId. Retry that for up
           # to two minutes; fail at once on anything else.
+          send_document() {
+            if [ '{{.DOCUMENT}}' = foundry-patch ]; then
+              AWS_MAX_ATTEMPTS=1 aws ssm send-command --timeout-seconds 120 "$@"
+            else
+              aws ssm send-command "$@"
+            fi
+          }
           err=$(mktemp)
           trap 'rm -f "$err"' EXIT
           command_id=
           for i in $(seq 1 24); do
-            if command_id=$(aws ssm send-command --region {{.AWS_REGION}} \
+            if command_id=$(send_document --region {{.AWS_REGION}} \
               --instance-ids {{.INSTANCE_ID}} --document-name {{.DOCUMENT}} \
               --document-version '$LATEST' \
               --comment '{{.COMMENT}}' \
@@ -334,9 +395,30 @@ tasks:
               *) break ;;
             esac
           done
-          aws ssm get-command-invocation --region {{.AWS_REGION}} \
-            --instance-id {{.INSTANCE_ID}} --command-id "$command_id" \
-            --query '[StandardOutputContent, StandardErrorContent]' --output text || true
+          read_output() {
+            aws ssm get-command-invocation --region {{.AWS_REGION}} \
+              --instance-id {{.INSTANCE_ID}} --command-id "$command_id" \
+              --query '[StandardOutputContent, StandardErrorContent]' --output text
+          }
+          if [ '{{.DOCUMENT}}' = foundry-patch ] && [ "$status" = Success ]; then
+            for attempt in 1 2 3; do
+              if output=$(read_output) && report=$(printf '%s\n' "$output" | awk -F. '
+                NR == 1 && /^release_before=2023\.[0-9]+\.[0-9]+$/ && length($NF) == 8 { before = $0 }
+                NR == 2 && /^release_after=2023\.[0-9]+\.[0-9]+$/ && length($NF) == 8 { after = $0 }
+                NR == 3 && /^packages_changed=[0-9]+$/ { changes = $0 }
+                END {
+                  if (!before || !after || !changes) exit 1
+                  print before; print after; print changes
+                }'); then
+                printf '%s\n' "$report"
+                exit 0
+              fi
+              if [ "$attempt" != 3 ]; then sleep 5; fi
+            done
+            echo "Could not read the patch report. Check command $command_id and host state before retrying." >&2
+            exit 1
+          fi
+          read_output || true
           if [ "$status" != Success ]; then
             echo "{{.DOCUMENT}} ended with status $status; {{.FAILURE}}" >&2
             exit 1

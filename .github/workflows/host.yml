@@ -52,6 +52,7 @@ jobs:
             bash -n "$script"
           done
           shellcheck "$root"/*.sh
+          python3 tests/check_patch_script.py "$root"
 
           # The drop-in must supply the timer's only schedule.
           units="$root/etc/systemd/system"

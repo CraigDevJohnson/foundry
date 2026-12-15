@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- [Patch Amazon Linux](docs/operations.md#patch-amazon-linux) from Host
+  control between sessions. The new manual action backs up both volumes
+  before starting the host and installs the release reviewed in Git (refs #74).
 - [Host contract](docs/host-contract.md) now checks the rendered Foundry
   service, renewal timer override and host scripts. The unused offline
   lifecycle and recovery tools have been removed. [Snapshot restores](docs/operations.md#restore-from-a-snapshot)

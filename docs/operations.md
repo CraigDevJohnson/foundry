@@ -104,15 +104,19 @@ stopping. If the host is starting, it waits for boot and then shuts down.
 `host:start` on a running host only waits for Foundry. `foundry.service` is enabled, so Foundry starts
 with the host.
 
-The **Host control** workflow in GitHub Actions runs the same tasks. Start it
-from the Actions tab, pick `status`, `diagnose`, `start`, `stop` or `proxy`, and for
-`stop` and `proxy` tick **nobody playing**. `proxy` runs the
-`foundry-proxy-setup` document ([The reverse proxy](#the-reverse-proxy)). It runs in the `foundry-host` GitHub Environment and
-assumes `foundry-host-control-ci` through the workloads GitHub OIDC provider.
-`infra/bootstrap/roles.tf` makes the role and `infra/ci.tf` sets what it may
-do. It can describe instances, start and stop this instance, and run only
-`foundry-shutdown`, `foundry-proxy-setup` and `foundry-diagnose` on it.
-Setup, once the role is applied:
+The **Host control** workflow in GitHub Actions runs the same tasks. From
+the Actions tab, pick `status`, `diagnose`, `start`, `stop`, `proxy` or
+[`patch`](#patch-amazon-linux). For `stop`, `proxy` and `patch`, tick
+**nobody playing** only after checking that nobody is playing or preparing.
+See [The reverse proxy](#the-reverse-proxy) for `proxy`.
+
+The workflow runs in the `foundry-host` GitHub Environment and assumes
+`foundry-host-control-ci` through the workloads GitHub OIDC provider.
+`infra/bootstrap/roles.tf` makes the role. `infra/ci.tf` lets it inspect
+instances, volumes and snapshots in Oregon, start and stop this instance,
+back up its two volumes, and send four fixed commands to the host.
+These are `foundry-shutdown`, `foundry-proxy-setup`, `foundry-diagnose`
+and `foundry-patch`. Set up the workflow once the role is applied.
 
 1. Create the `foundry-host` environment under the repository's
    Settings > Environments. Set **Deployment branches** to `main` only: the
@@ -429,6 +433,92 @@ aws ec2 describe-snapshots --profile workloads-readonly --owner-ids self \
     Name=tag:aws:dlm:lifecycle-schedule-name,Values=monthly Name=status,Values=completed \
   --query 'sort_by(Snapshots,&StartTime)[].[VolumeId,SnapshotId,StartTime]' --output table
 ```
+
+## Patch Amazon Linux
+
+Review OS updates monthly and sooner for urgent
+[Amazon Linux advisories](https://alas.aws.amazon.com/alas2023.html).
+The [Diagnose report](#diagnose-the-host) can flag a newer release.
+Patching is manual. It upgrades OS packages, including the kernel when
+available. Foundry core, game systems and modules are separate upgrades.
+
+1. Pick a [numbered AL2023 release](https://docs.aws.amazon.com/linux/al2023/release-notes/document-history.html)
+   and review the change to `host_os_release` in [variables.tf](../infra/variables.tf)
+   in a PR. Review the release notes for Node.js, nginx and kernel changes.
+   Follow the [rollout order](../infra/README.md#rolling-out-host-patching).
+   Host control runs the deployed document. It cannot accept a release number.
+2. Reserve a maintenance window outside play and preparation. Keep everyone
+   out of Foundry and Foundry Admin until verification finishes. Check free
+   space on the root volume, [end the session](#start-and-stop) and wait for
+   `stopped`. The run incurs EC2 time and storage for two manual snapshots.
+   An agent needs Craig's approval for the run and its snapshots.
+3. On `main`, open **Actions > Host control > Run workflow**, choose
+   **patch** and confirm **nobody playing**. The local equivalent is
+   `AWS_PROFILE=workloads-admin task host:patch -- --nobody-playing`.
+   Run only one of these. The task takes the [two-volume backup](#snapshot-before-an-upgrade)
+   itself. Save the printed inspection command and both snapshot IDs.
+4. The task verifies both snapshots completed and the same host and
+   volumes are still in place. It starts that host for maintenance.
+   `foundry-patch` stops Foundry with the normal writer and listener
+   checks before running the [pinned package upgrade](https://docs.aws.amazon.com/linux/al2023/ug/deterministic-upgrades-usage.html).
+   Compare `release_after` with the reviewed release. The report also
+   shows `release_before` and `packages_changed`, the number of distinct
+   RPM names added, updated or removed. A successful run schedules
+   power-off and waits for EC2 to report `stopped`.
+5. Start the host to boot the updated kernel and packages. From the
+   repository root, run the following checks.
+
+   ```sh
+   AWS_PROFILE=workloads-admin task host:start
+   curl --silent --show-error --output /dev/null --write-out '%{http_code}\n' https://foundry.craigdevjohnson.com/join
+   ```
+
+   Expect HTTP 200 with a valid certificate. Check the join page and
+   [Diagnose](#diagnose-the-host) for Foundry, Node.js and nginx health.
+   Keep the pair until verification passes. If nobody will play now,
+   end the session again. Release the snapshots separately when ready.
+
+**If the run fails or is interrupted**, check the host state and the
+Systems Manager command history before retrying. A lost response can
+leave work in progress. Inspect the original snapshot request before
+creating another. A failed clean shutdown prevents the upgrade. A failed
+upgrade or release check leaves the host on for inspection. Keep players
+out, check `/var/log/dnf.log` privately and never force a stop during a
+package transaction. The patch and both stop commands share a lock.
+If another stop wins, let it finish. A concurrent stop can report a
+failure even when the first operation succeeds. Check its command ID
+and the EC2 state before acting on an alert. If only the patch report
+is missing, read the existing command's output by ID. A rerun takes a
+fresh pair, so keep the original pair.
+
+### Roll back a failed OS patch
+
+Use the two completed snapshots from the **same pre-patch request**.
+Verify their volume IDs with the saved inspection command. Preserve both
+original volumes and any later game data. Craig must approve recovery
+changes and temporary volumes separately.
+
+1. Once package operations have ended, stop the host cleanly. If the OS
+   cannot boot or Systems Manager is unavailable, have Craig assess the
+   failed instance before using EC2's normal stop. Wait for `stopped`.
+   Record its Availability Zone, root device name, volume mappings, tags
+   and `DeleteOnTermination` settings.
+2. [Restore the root volume](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-restoring-volume.html)
+   from the root snapshot as an encrypted gp3 volume in that same zone.
+   Tag it `Name=foundry-root` and `project=foundry`. Wait for it to become
+   available. Detach the failed root, retain it, and attach the restored
+   volume at the recorded **root device name**. Verify the attachment and
+   [restore the original deletion setting](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/preserving-volumes-on-termination.html).
+3. Keep the original data volume at `/dev/sdf`. The restored OS mounts it
+   by volume ID. Boot the restored host with access to play still closed.
+   If game files also need recovery, use the matching data snapshot and
+   [restore the files](#restore-from-a-snapshot) onto that volume with
+   Foundry stopped. A replacement data volume would have a different
+   ID and would require reconciling both fstab and OpenTofu.
+4. Repeat the join and health checks. Review the next infrastructure plan
+   for the new root ID, its tags and the Host control policy's volume ARN.
+   Resolve any unexpected replacement before applying. Keep the failed
+   root and backup pair until Craig confirms recovery.
 
 ## Snapshot before an upgrade
 

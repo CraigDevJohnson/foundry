@@ -6,6 +6,7 @@
 
 locals {
   host_control_role_name = "foundry-host-control-ci"
+  backup_snapshots       = "arn:aws:ec2:${local.region}::snapshot/*"
 
   # The proxy document installs this commit's proxy scripts on the host
   # and runs the setup (ADR 0008).
@@ -26,8 +27,8 @@ removed {
   }
 }
 
-# Runs templates/foundry-shutdown.sh as root. It has no parameters, so
-# SendCommand callers can't change what runs.
+# A local stop can overlap a patch even though GitHub serializes its runs.
+# The marker covers the gap between SSM returning and EC2 stopping the host.
 resource "aws_ssm_document" "shutdown" {
   name            = "foundry-shutdown"
   document_type   = "Command"
@@ -41,7 +42,19 @@ resource "aws_ssm_document" "shutdown" {
       name   = "shutdownFoundry"
       inputs = {
         timeoutSeconds = "300"
-        runCommand     = [file("${path.module}/templates/foundry-shutdown.sh")]
+        runCommand = [<<-SCRIPT
+          #!/bin/bash
+          exec 9>/run/foundry-stop.lock || exit 1
+          if ! flock -n 9; then
+            echo "Another stop or patch is running. Leaving the host on." >&2
+            exit 1
+          fi
+          (
+          ${chomp(local.shutdown_script)}
+          ) || exit 1
+          : >/run/foundry-stop.requested || exit 1
+        SCRIPT
+        ]
       }
     }]
   })
@@ -112,13 +125,87 @@ resource "aws_ssm_document" "proxy_setup" {
   }
 }
 
+resource "aws_ssm_document" "patch" {
+  name            = "foundry-patch"
+  document_type   = "Command"
+  document_format = "JSON"
+
+  content = jsonencode({
+    schemaVersion = "2.2"
+    description   = "Stop Foundry, update Amazon Linux to ${var.host_os_release} and schedule power-off"
+    mainSteps = [{
+      action = "aws:runShellScript"
+      name   = "patchFoundryHost"
+      inputs = {
+        timeoutSeconds = "1200"
+        runCommand = [templatefile("${path.module}/templates/foundry-patch.sh.tftpl", {
+          host_os_release = var.host_os_release
+          shutdown_script = local.shutdown_script
+          power_off       = file("${path.module}/templates/foundry-power-off.sh")
+        })]
+      }
+    }]
+  })
+
+  lifecycle {
+    precondition {
+      condition     = endswith(local.shutdown_script, "\n") && !can(regex("(?m)^FOUNDRY_SHUTDOWN_SCRIPT$", local.shutdown_script))
+      error_message = "The embedded shutdown script must end in a newline and may not contain its own heredoc terminator."
+    }
+  }
+}
+
 data "aws_iam_policy_document" "host_control" {
-  # Describe* has no resource-level permissions. The tasks find the host by
-  # its Name and project tags.
   statement {
-    sid       = "FindHost"
-    actions   = ["ec2:DescribeInstances"]
+    sid       = "ReadHostAndBackups"
+    actions   = ["ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:DescribeSnapshots"]
     resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [local.region]
+    }
+  }
+
+  statement {
+    sid     = "SnapshotHostVolumes"
+    actions = ["ec2:CreateSnapshots"]
+    resources = [
+      aws_instance.host.arn,
+      "arn:aws:ec2:${local.region}:${local.workloads_account_id}:volume/${aws_instance.host.root_block_device[0].volume_id}",
+      "arn:aws:ec2:${local.region}:${local.workloads_account_id}:volume/${aws_ebs_volume.data.id}",
+    ]
+  }
+
+  statement {
+    sid       = "CreateBackupPair"
+    actions   = ["ec2:CreateSnapshots"]
+    resources = [local.backup_snapshots]
+
+    condition {
+      test     = "StringLike"
+      variable = "aws:RequestTag/foundry-request"
+      values   = ["?*"]
+    }
+  }
+
+  statement {
+    sid       = "TagBackupOnCreate"
+    actions   = ["ec2:CreateTags"]
+    resources = [local.backup_snapshots]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:CreateAction"
+      values   = ["CreateSnapshots"]
+    }
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "aws:TagKeys"
+      values   = ["Name", "project", "foundry-request"]
+    }
   }
 
   statement {
@@ -139,6 +226,7 @@ data "aws_iam_policy_document" "host_control" {
       aws_ssm_document.shutdown.arn,
       aws_ssm_document.proxy_setup.arn,
       aws_ssm_document.diagnose.arn,
+      "arn:aws:ssm:${local.region}:${local.workloads_account_id}:document/${aws_ssm_document.patch.name}",
     ]
   }
 
