@@ -270,7 +270,10 @@ redirect (such as to the license page), another status or a larger body is
 The controller writes JSON lines to standard error, which Lambda sends to the
 function's log group. Each `GET /server` writes a `status` line with the
 reported state, each check and its reason, the join page's HTTP status and the
-agent's last ping. Each start and stop writes a `start` or `stop` line ([Who
+agent's last ping. When the probe sees a certificate, `certificate_expires`
+gives its expiry in UTC.
+
+Each start and stop writes a `start` or `stop` line ([Who
 asked](#who-asked)) with its outcome (`started`, `started_elsewhere`, `sent`,
 `sent_not_recorded`, `unchanged`, `confirmation_required`,
 `refused_stopping`, `refused_starting`, `refused_agent_offline`,
@@ -281,8 +284,11 @@ warning and says why. Reasons are fixed categories: `observed`, `no_record`,
 `unexpected_record`, `unexpected_state`, `access_denied`, `timeout`,
 `canceled`, `provider_error`, `unexpected_status`, `response_too_large`,
 `tls_error`, `network_error`, `response_error`, `host_not_running`,
-`host_unknown` and `no_launch_time`. The line is a warning when EC2 could not
-be read. Every request also writes a `request` line with the method, the route
+`host_unknown` and `no_launch_time`. The controller logs a `status` warning
+when it cannot read EC2 or when [certificate renewal is due](operations.md#certificate-renewal)
+(`certificate=renewal_due`).
+
+Every request also writes a `request` line with the method, the route
 pattern (never the path), the status code and the time taken. No line carries
 a header or a body, and only a start or stop line carries the Member.
 

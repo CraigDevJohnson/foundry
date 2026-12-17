@@ -163,6 +163,36 @@ func TestNativeHostStatesAndDependentProbes(t *testing.T) {
 	}
 }
 
+func TestCertificateRenewalDue(t *testing.T) {
+	launched := testNow.Add(-15 * time.Minute)
+	window := testNow.Add(30 * 24 * time.Hour)
+	soon := window.Add(-time.Second)
+	later := window.Add(time.Second)
+	for _, test := range []struct {
+		name    string
+		launch  time.Time
+		expires *time.Time
+		want    bool
+	}{
+		{"no certificate", launched, nil, false},
+		{"no launch time", time.Time{}, &soon, false},
+		{"just before 15 minutes", launched.Add(time.Second), &soon, false},
+		{"exactly 15 minutes", launched, &soon, true},
+		{"just after 15 minutes", launched.Add(-time.Second), &soon, true},
+		{"exactly 30 days", launched, &window, true},
+		{"more than 30 days", launched, &later, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := Report{ObservedAt: testNow}
+			r.Host.LaunchTime = test.launch
+			r.HTTPS.CertificateExpires = test.expires
+			if got := r.CertificateRenewalDue(); got != test.want {
+				t.Errorf("CertificateRenewalDue() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestMissingLaunchTimeStaysMissing(t *testing.T) {
 	s := testService(t)
 	output := withStop(hostOutput("running"), testCommand, "2026-10-13T18:01:00Z")
