@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- The controller logs the served certificate's expiry during status checks
+  and warns when [renewal is due](docs/operations.md#certificate-renewal) (refs #65).
+
 - `task host:start` and `task host:status`, and so Host control, now check
   Foundry's join page as the controller does. A redirect, an HTTP 204,
   an oversized or cut-off page, or a 503 no longer counts as Foundry being

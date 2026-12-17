@@ -269,6 +269,13 @@ its [first certificate](../infra/README.md#rebuilding-the-host).
   restarted and holds no copy of the certificate. `foundry.sh` must be the
   only file in that hook directory.
 
+When the join page returns an HTTPS response, the [controller's status
+log](status-api.md#logs) shows the served certificate's UTC expiry in
+`certificate_expires`. Once the host has been up for at least 15 minutes,
+the controller warns `certificate=renewal_due` if the certificate expires
+within 30 days. If you see this warning, check `certbot-renew.timer` and
+the boot and renewal journals below.
+
 After the next start, check the boot journal through Session Manager.
 The timestamps show seconds since boot. Look for Certbot to start within
 two minutes. After success, the oneshot returns to `inactive`, so

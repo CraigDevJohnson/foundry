@@ -91,7 +91,8 @@ type SSMObservation struct {
 
 type HTTPSObservation struct {
 	Observation
-	HTTPStatus int
+	HTTPStatus         int
+	CertificateExpires *time.Time
 }
 
 // StopObservation is the latest stop sent to the host since EC2 last started
@@ -110,6 +111,16 @@ type Report struct {
 	HTTPS      HTTPSObservation
 	Stop       StopObservation
 	ObservedAt time.Time
+}
+
+// CertificateRenewalDue allows the renewal timer to catch up after boot
+// before flagging a certificate in the 30-day renewal window.
+func (r Report) CertificateRenewalDue() bool {
+	if r.HTTPS.CertificateExpires == nil || r.Host.LaunchTime.IsZero() {
+		return false
+	}
+	return r.ObservedAt.Sub(r.Host.LaunchTime) >= 15*time.Minute &&
+		r.HTTPS.CertificateExpires.Sub(r.ObservedAt) <= 30*24*time.Hour
 }
 
 type Service struct {

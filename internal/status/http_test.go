@@ -41,10 +41,11 @@ func TestHTTPSResponseClassification(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			var redirects atomic.Int32
+			var requests atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
 				if r.URL.Path != "/join" {
-					redirects.Add(1)
+					t.Errorf("unexpected path %s", r.URL.Path)
 				}
 				if r.Method != "GET" {
 					t.Errorf("method=%s", r.Method)
@@ -65,8 +66,11 @@ func TestHTTPSResponseClassification(t *testing.T) {
 			if result.State != test.state || result.Reason != test.reason || result.HTTPStatus != test.code {
 				t.Fatalf("result=%+v", result)
 			}
-			if redirects.Load() != 0 {
-				t.Fatal("redirect followed")
+			if got := result.CertificateExpires; got == nil || !got.Equal(server.Certificate().NotAfter) || got.Location() != time.UTC {
+				t.Errorf("certificate expiry %v, want %v in UTC", got, server.Certificate().NotAfter)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Errorf("got %d requests, want 1", got)
 			}
 		})
 	}
@@ -78,7 +82,7 @@ func TestTLSVerification(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 	result := NewHTTPProbe().Probe(context.Background(), server.URL+"/join")
-	if result.State != "unreachable" || result.Reason != "tls_error" || result.HTTPStatus != 0 {
+	if result.State != "unreachable" || result.Reason != "tls_error" || result.HTTPStatus != 0 || result.CertificateExpires != nil {
 		t.Fatalf("result=%+v", result)
 	}
 }
@@ -129,7 +133,7 @@ func TestBrokenResponseBodyAndConnection(t *testing.T) {
 	}
 	server.Close()
 	result = probe.Probe(context.Background(), server.URL+"/join")
-	if result.State != "unreachable" || result.Reason != "network_error" {
+	if result.State != "unreachable" || result.Reason != "network_error" || result.CertificateExpires != nil {
 		t.Fatalf("result=%+v", result)
 	}
 }

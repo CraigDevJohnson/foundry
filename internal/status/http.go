@@ -35,6 +35,10 @@ func (p *HTTPProbe) Probe(ctx context.Context, endpoint string) HTTPSObservation
 	}
 	defer response.Body.Close()
 	result := HTTPSObservation{Observation: Observation{State: "unexpected_response", Reason: "unexpected_status"}, HTTPStatus: response.StatusCode}
+	if response.TLS != nil && len(response.TLS.PeerCertificates) > 0 {
+		expires := response.TLS.PeerCertificates[0].NotAfter.UTC()
+		result.CertificateExpires = &expires
+	}
 	if response.ContentLength > MaxResponseBytes {
 		result.Reason = "response_too_large"
 		return result

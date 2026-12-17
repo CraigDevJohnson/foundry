@@ -516,8 +516,8 @@ func (h *Handler) logAsked(ctx context.Context, level slog.Level, action, outcom
 }
 
 // logReport writes one line per observation, with the reasons the answer
-// leaves out, so the operator can see why a check failed. A host EC2 could not
-// describe is a warning. The Member is never logged for a read.
+// leaves out. An unreadable host or a certificate due for renewal warrants
+// a warning. The Member is never logged for a read.
 func (h *Handler) logReport(ctx context.Context, report status.Report, state string) {
 	level := slog.LevelInfo
 	if report.Host.State == "unknown" {
@@ -535,6 +535,13 @@ func (h *Handler) logReport(ctx context.Context, report status.Report, state str
 	}
 	if report.HTTPS.HTTPStatus != 0 {
 		attributes = append(attributes, "foundry_http_status", report.HTTPS.HTTPStatus)
+	}
+	if expires := report.HTTPS.CertificateExpires; expires != nil {
+		attributes = append(attributes, "certificate_expires", expires.UTC().Format(time.RFC3339))
+	}
+	if report.CertificateRenewalDue() {
+		level = slog.LevelWarn
+		attributes = append(attributes, "certificate", "renewal_due")
 	}
 	h.Log.Log(ctx, level, "status", attributes...)
 }

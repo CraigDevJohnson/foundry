@@ -339,6 +339,87 @@ func TestAnswersLeakNothing(t *testing.T) {
 	}
 }
 
+func TestCertificateStatusLog(t *testing.T) {
+	healthy := now.Add(60 * 24 * time.Hour)
+	soon := now.Add(24 * time.Hour).In(time.FixedZone("local", -7*3600))
+	for _, test := range []struct {
+		name     string
+		launched time.Time
+		expires  *time.Time
+		level    string
+	}{
+		{"healthy", hourAgo, &healthy, "INFO"},
+		{"renewal due", hourAgo, &soon, "WARN"},
+		{"during startup", recently, &soon, "INFO"},
+		{"no date", hourAgo, nil, "INFO"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := report("running", "online", "responding", test.launched)
+			r.HTTPS.HTTPStatus = http.StatusOK
+			r.HTTPS.CertificateExpires = test.expires
+			h, logs := newServer(fixed(r))
+			recorder := do(h, http.MethodGet, "/server")
+			want := `{"state":"ready","join_url":"https://foundry.example.com:30000/join","started_at":"` + test.launched.Format(time.RFC3339) +
+				`","checked_at":"2026-10-13T18:03:12Z","checks":{"host":"running","agent":"online","foundry":"responding","stop":"none"}}` + "\n"
+			if recorder.Code != http.StatusOK || recorder.Body.String() != want {
+				t.Errorf("GET /server: %d %s", recorder.Code, recorder.Body)
+			}
+			var line map[string]any
+			if err := json.NewDecoder(logs).Decode(&line); err != nil {
+				t.Fatal(err)
+			}
+			if line["msg"] != "status" || line["level"] != test.level || line["state"] != Ready {
+				t.Errorf("status log: %v", line)
+			}
+			expiry, hasExpiry := line["certificate_expires"]
+			if test.expires == nil {
+				if hasExpiry {
+					t.Errorf("unexpected certificate expiry: %v", line)
+				}
+			} else if expiry != test.expires.UTC().Format(time.RFC3339) {
+				t.Errorf("certificate expiry: %v", line)
+			}
+			warning, hasWarning := line["certificate"]
+			if hasWarning != (test.level == "WARN") || hasWarning && warning != "renewal_due" {
+				t.Errorf("renewal warning: %v", line)
+			}
+		})
+	}
+}
+
+func TestStatusProbeCount(t *testing.T) {
+	for _, test := range []struct {
+		host   ec2types.InstanceStateName
+		state  string
+		probes int
+	}{
+		{ec2types.InstanceStateNameRunning, Ready, 1},
+		{ec2types.InstanceStateNameStopped, Stopped, 0},
+	} {
+		t.Run(string(test.host), func(t *testing.T) {
+			probes := 0
+			observer := service(
+				ec2Func(func(context.Context) (*ec2.DescribeInstancesOutput, error) {
+					out := running(hourAgo)
+					out.Reservations[0].Instances[0].State.Name = test.host
+					return out, nil
+				}),
+				ssmFunc(func(context.Context) (*ssm.DescribeInstanceInformationOutput, error) {
+					return &ssm.DescribeInstanceInformationOutput{}, nil
+				}),
+				probeFunc(func(context.Context) status.HTTPSObservation {
+					probes++
+					return status.HTTPSObservation{Observation: status.Observation{State: "responding"}}
+				}))
+			h, _ := newServer(observer)
+			a := decode(t, do(h, http.MethodGet, "/server"))
+			if a.State != test.state || probes != test.probes {
+				t.Errorf("state=%s, probes=%d", a.State, probes)
+			}
+		})
+	}
+}
+
 func TestLogsCarryTheReasons(t *testing.T) {
 	ping := now.Add(-time.Minute)
 	r := report("running", "online", "unexpected_response", now.Add(-time.Hour))
