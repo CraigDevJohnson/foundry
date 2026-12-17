@@ -66,7 +66,7 @@ The Taskfile's host tasks find the host by its `Name=foundry` and
 the AWS profile in the environment:
 
 ```sh
-AWS_PROFILE=workloads-readonly task host:status   # instance state and whether Foundry answers
+AWS_PROFILE=workloads-readonly task host:status   # instance state and what Foundry's join page answers
 AWS_PROFILE=workloads-admin task host:start       # start, then wait up to 5 minutes for Foundry
 AWS_PROFILE=workloads-admin task host:stop        # shut Foundry down, then stop the instance
 AWS_PROFILE=workloads-admin task host:snapshot    # snapshot both volumes of the stopped host before an upgrade
@@ -102,7 +102,10 @@ process and listener. Then check nobody is playing and retry `task host:stop`.
 stopping. If the host is starting, it waits for boot and then shuts down.
 
 `host:start` on a running host only waits for Foundry. `foundry.service` is enabled, so Foundry starts
-with the host.
+with the host. `host:start` and `host:status` check `/join` as the controller does: only a direct,
+complete HTTP 200 of at most 64 KiB counts, and a redirect is never followed.
+If the join page isn't ready within 5 minutes, `host:start` fails and leaves the
+host running.
 
 The **Host control** workflow in GitHub Actions runs the same tasks. From
 the Actions tab, pick `status`, `diagnose`, `start`, `stop`, `proxy` or

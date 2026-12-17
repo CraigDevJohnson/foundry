@@ -131,7 +131,7 @@ class HostReadinessTests(unittest.TestCase):
             with self.subTest(size=len(body)):
                 process = self.run_task('host:start', [status(200, body)])
                 self.assertEqual(process.returncode, 0, self.output)
-                self.assertIn('/join answers', process.stdout)
+                self.assertIn('Foundry answers at', process.stdout)
                 self.assertEqual(self.paths, ['/join'])
 
     def test_start_never_reports_success_on_a_page_players_cannot_use(self):
@@ -150,7 +150,7 @@ class HostReadinessTests(unittest.TestCase):
     def test_start_recovers_from_unavailable_to_ready_without_a_second_start(self):
         process = self.run_task('host:start', [status(503), status(503), OK], state='stopped')
         self.assertEqual(process.returncode, 0, self.output)
-        self.assertIn('/join answers', process.stdout)
+        self.assertIn('Foundry answers at', process.stdout)
         self.assertEqual(self.paths, ['/join'] * 3)
         self.assertEqual(len(self.ec2('start-instances')), 1)
         self.assertEqual(self.elapsed, 10)
