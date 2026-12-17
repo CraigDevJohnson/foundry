@@ -26,6 +26,17 @@ esac
 # passes in a second of real time.
 DATE = '#!/bin/sh\ncat clock\n'
 SLEEP = '#!/bin/sh\necho $(( $(cat clock) + $1 )) > clock\n'
+# Each request costs 9 seconds of that clock, or its --max-time if less, so a
+# loop that ignores the time spent probing overruns the deadline.
+CURL = r'''#!/bin/sh
+limit=
+for arg; do [ "$prev" = --max-time ] && limit=$arg; prev=$arg; done
+[ "$limit" -lt 9 ] && cost=$limit || cost=9
+echo $(( $(cat clock) + cost )) > clock
+exec /usr/bin/curl "$@"
+'''
+# An operator's curl settings must not make a redirect count.
+CURLRC = 'location\n'
 
 
 def responder(replies, paths):
@@ -80,7 +91,7 @@ def silent(handler):
 
 
 OK = status(200, b'join page')
-REDIRECT = status(302, headers=[('Location', '/join')])
+REDIRECT = status(302, headers=[('Location', '/ready')])
 NOT_READY = {
     'redirect': REDIRECT,
     'no content': status(204),
@@ -109,7 +120,8 @@ class HostReadinessTests(unittest.TestCase):
             shutil.copy(ROOT / 'Taskfile.yml', root)
             (root / 'clock').write_text('1000\n')
             (root / 'calls').write_text('')
-            for tool, body in [('aws', AWS), ('date', DATE), ('sleep', SLEEP)]:
+            (root / '.curlrc').write_text(CURLRC)
+            for tool, body in [('aws', AWS), ('date', DATE), ('sleep', SLEEP), ('curl', CURL)]:
                 (root / tool).write_text(body)
                 (root / tool).chmod(0o755)
             env = {'PATH': f'{tmp}:/usr/bin:/bin', 'HOME': tmp, 'TMPDIR': tmp,
@@ -143,8 +155,7 @@ class HostReadinessTests(unittest.TestCase):
                 self.assertIn('within 5 minutes', process.stderr)
                 self.assertIn('left running', process.stderr)
                 self.assertEqual(set(self.paths), {'/join'}, 'never follows a redirect or probes /')
-                self.assertGreaterEqual(self.elapsed, 300)
-                self.assertLess(self.elapsed, 310)
+                self.assertEqual(self.elapsed, 300)
                 self.assertEqual(self.ec2('stop-instances'), [])
 
     def test_start_recovers_from_unavailable_to_ready_without_a_second_start(self):
@@ -153,7 +164,18 @@ class HostReadinessTests(unittest.TestCase):
         self.assertIn('Foundry answers at', process.stdout)
         self.assertEqual(self.paths, ['/join'] * 3)
         self.assertEqual(len(self.ec2('start-instances')), 1)
-        self.assertEqual(self.elapsed, 10)
+        self.assertEqual(self.elapsed, 3 * 9 + 2 * 5)
+
+    def test_start_accepts_the_join_page_only_until_the_deadline(self):
+        # 21 rounds of a 9-second probe and a 5-second sleep reach 294
+        # seconds, so the last probe may take only 6.
+        process = self.run_task('host:start', [status(503)] * 22 + [OK])
+        self.assertNotEqual(process.returncode, 0, self.output)
+        self.assertEqual(len(self.paths), 22)
+        self.assertEqual(self.elapsed, 300)
+        process = self.run_task('host:start', [status(503)] * 21 + [OK])
+        self.assertEqual(process.returncode, 0, self.output)
+        self.assertEqual(self.elapsed, 300)
 
     def test_start_on_a_running_host_only_waits_for_the_join_page(self):
         process = self.run_task('host:start', [OK])
