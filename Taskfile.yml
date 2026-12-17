@@ -13,6 +13,18 @@ vars:
     --filters Name=tag:Name,Values=foundry Name=tag:project,Values=foundry
     Name=instance-state-name,Values=pending,running,stopping,stopped
     --query 'Reservations[].Instances[].InstanceId' --output text
+  # Asks the join page once, as the controller does (internal/status/http.go):
+  # ready only on a direct, complete HTTP 200 of at most 64 KiB within
+  # $probe_time seconds (default 10). -q skips ~/.curlrc, so no redirect is
+  # ever followed. Sets $join to ready or to what came back instead.
+  PROBE_JOIN: >-
+    rc=0; code=$(curl -q -sS -o /dev/null -w '%{http_code}' --max-time "${probe_time:-10}" --max-filesize 65536
+    '{{.FOUNDRY_URL}}/join' 2>/dev/null) || rc=$?;
+    case "$rc:$code" in
+    0:200) join=ready ;;
+    0:*) join="HTTP $code" ;;
+    *) join='no complete response' ;;
+    esac
 
 tasks:
   default:
@@ -89,7 +101,7 @@ tasks:
       - '{{.GO}} run golang.org/x/vuln/cmd/govulncheck@{{.GOVULNCHECK_VERSION}} -mode=binary dist/bootstrap'
 
   host:status:
-    desc: Show the host's state and whether Foundry answers
+    desc: Show the host's state and whether Foundry's join page answers
     vars: &host-vars
       INSTANCE_ID:
         sh: '{{.FIND_HOST}}'
@@ -104,8 +116,12 @@ tasks:
       - echo 'Host {{.INSTANCE_ID}} is {{.HOST_STATE}}'
       - cmd: |
           if [ '{{.HOST_STATE}}' = running ]; then
-            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 '{{.FOUNDRY_URL}}/' || true)
-            echo "Foundry at {{.FOUNDRY_URL}} answered HTTP ${code:-none}"
+            {{.PROBE_JOIN}}
+            if [ "$join" = ready ]; then
+              echo 'Foundry {{.FOUNDRY_URL}}/join answers HTTP 200'
+            else
+              echo "Foundry {{.FOUNDRY_URL}}/join answered $join"
+            fi
           fi
         silent: true
 
@@ -120,7 +136,7 @@ tasks:
         silent: true
 
   host:start:
-    desc: Start the host and wait until Foundry answers
+    desc: Start the host and wait until Foundry's join page answers
     vars: *host-vars
     preconditions: *one-host
     cmds:
@@ -141,14 +157,18 @@ tasks:
           aws ec2 wait instance-running --region {{.AWS_REGION}} --instance-ids {{.INSTANCE_ID}} || exit 1
       - cmd: |
           deadline=$(( $(date +%s) + 300 ))
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            if curl -fsS -o /dev/null --max-time 10 '{{.FOUNDRY_URL}}/' 2>/dev/null; then
-              echo 'Foundry is up at {{.FOUNDRY_URL}}'
+          join='no complete response'
+          while left=$(( deadline - $(date +%s) )); [ "$left" -gt 0 ]; do
+            probe_time=$(( left < 10 ? left : 10 ))
+            {{.PROBE_JOIN}}
+            if [ "$join" = ready ] && [ "$(date +%s)" -le "$deadline" ]; then
+              echo 'Foundry answers at {{.FOUNDRY_URL}}/join'
               exit 0
             fi
-            sleep 5
+            left=$(( deadline - $(date +%s) ))
+            [ "$left" -gt 0 ] && sleep $(( left < 5 ? left : 5 ))
           done
-          echo 'The host is running, but Foundry did not answer within 5 minutes' >&2
+          echo "{{.FOUNDRY_URL}}/join did not answer within 5 minutes (last: $join); the host is left running" >&2
           exit 1
         silent: true
 
@@ -313,16 +333,18 @@ tasks:
           FAILURE: read its output above; the host is left running
       - cmd: |
           deadline=$(( $(date +%s) + 300 ))
-          code=
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 '{{.FOUNDRY_URL}}/join' 2>/dev/null || true)
-            if [ "$code" = 200 ]; then
+          join='no complete response'
+          while left=$(( deadline - $(date +%s) )); [ "$left" -gt 0 ]; do
+            probe_time=$(( left < 10 ? left : 10 ))
+            {{.PROBE_JOIN}}
+            if [ "$join" = ready ] && [ "$(date +%s)" -le "$deadline" ]; then
               echo 'Foundry answers at {{.FOUNDRY_URL}}/join'
               exit 0
             fi
-            sleep 5
+            left=$(( deadline - $(date +%s) ))
+            [ "$left" -gt 0 ] && sleep $(( left < 5 ? left : 5 ))
           done
-          echo "{{.FOUNDRY_URL}}/join did not answer 200 from here within 5 minutes (last: ${code:-no connection}), though it did on the host. If the security group still opens 30000 instead of 443, run the Deploy apply for the proxy change; the host is left running." >&2
+          echo "{{.FOUNDRY_URL}}/join did not answer 200 from here within 5 minutes (last: $join), though it did on the host. If the security group still opens 30000 instead of 443, run the Deploy apply for the proxy change; the host is left running." >&2
           exit 1
         silent: true
       # In a fresh invocation: Task caches a dynamic variable's result for the

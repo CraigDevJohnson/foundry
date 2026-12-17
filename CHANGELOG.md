@@ -6,6 +6,11 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- `task host:start` and `task host:status`, and so Host control, now check
+  Foundry's join page as the controller does. A redirect, an HTTP 204,
+  an oversized or cut-off page, or a 503 no longer counts as Foundry being
+  up, and the five-minute wait now ends on time (refs #66).
+
 - [Admin status](docs/status-api.md#get-adminserver) can report the number
   connected to an active world. The player response omits it. Stopping
   still requires confirmation even at zero (refs #78).
