@@ -134,8 +134,8 @@ type awsHost struct {
 	state    string
 	launched time.Time
 	tags     map[string]string
-	// users is the count the host's sampler has just published, or nil.
-	// lastBusy is the last time it saw somebody, or zero.
+	// users is the count the host's sampler has just published, or nil when it
+	// had none. lastBusy is the last time it saw somebody, or zero.
 	users    *uint64
 	lastBusy time.Time
 	page     status.HTTPSObservation
@@ -180,13 +180,14 @@ func (f *awsHost) DescribeInstances(context.Context, *ec2.DescribeInstancesInput
 	for key, value := range f.tags {
 		host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String(key), Value: aws.String(value)})
 	}
+	sample := "unknown"
 	if f.users != nil {
-		value := fmt.Sprintf("%d:%d", f.clock.Unix(), *f.users)
-		if !f.lastBusy.IsZero() {
-			value += fmt.Sprintf(":%d", f.lastBusy.Unix())
-		}
-		host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:users"), Value: aws.String(value)})
+		sample = fmt.Sprintf("%d:%d", f.clock.Unix(), *f.users)
 	}
+	if !f.lastBusy.IsZero() {
+		sample += fmt.Sprintf(":%d", f.lastBusy.Unix())
+	}
+	host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:users"), Value: aws.String(sample)})
 	return out, nil
 }
 
@@ -599,6 +600,9 @@ func TestIdleStopAt(t *testing.T) {
 		{"count missing since the check", func(f *awsHost) { f.users = nil }, ""},
 		{"someone joined since the check", func(f *awsHost) { f.users = aws.Uint64(1) }, ""},
 		{"a visit since the timer started", func(f *awsHost) { f.lastBusy = f.clock.Add(-3 * time.Minute) }, "2026-12-24T03:27:00Z"},
+		{"a visit that ended with the world closed", func(f *awsHost) {
+			f.users, f.page, f.lastBusy = nil, setupScreen, f.clock.Add(-3*time.Minute)
+		}, "2026-12-24T03:27:00Z"},
 		{"a visit before the timer started", func(f *awsHost) { f.lastBusy = f.clock.Add(-15 * time.Minute) }, "2026-12-24T03:20:00Z"},
 		{"a visit after a failed stop", func(f *awsHost) {
 			f.recordStop(ssmtypes.CommandInvocationStatusFailed)
