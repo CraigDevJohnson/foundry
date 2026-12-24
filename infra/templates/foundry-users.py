@@ -112,7 +112,9 @@ def main():
     subprocess.run(
         ['/usr/bin/aws', 'ec2', 'create-tags', '--region', 'us-west-2',
          '--resources', sys.argv[1], '--tags', f'Key=foundry:users,Value={value}'],
-        env={'PATH': os.defpath, 'AWS_MAX_ATTEMPTS': '1', 'AWS_PAGER': ''},
+        # The unit's dynamic user has no passwd entry, and the AWS CLI stops at
+        # import when it can't find a home directory.
+        env={'PATH': os.defpath, 'HOME': '/nonexistent', 'AWS_MAX_ATTEMPTS': '1', 'AWS_PAGER': ''},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         timeout=5, check=True)
     return 0

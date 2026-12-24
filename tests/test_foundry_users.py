@@ -83,6 +83,7 @@ class UserSamplerTests(unittest.TestCase):
             self.assertEqual(aws.call_args.kwargs[stream], subprocess.DEVNULL)
         self.assertEqual(aws.call_args.kwargs['timeout'], 5)
         self.assertNotIn('AWS_PROFILE', aws.call_args.kwargs['env'])
+        self.assertEqual(aws.call_args.kwargs['env']['HOME'], '/nonexistent')
 
     def test_count_without_world_and_with_private_fields(self):
         self.invoke(OK + b'\r\n' + EMPTY, '1700000000:0')
