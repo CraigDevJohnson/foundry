@@ -89,20 +89,55 @@ def check_values(value):
         raise ValueError
 
 
-def sample():
+def connected_users():
     try:
-        timestamp = int(time.time())
         data = json.loads(read_status(), object_pairs_hook=unique_object, parse_int=integer)
-        if timestamp <= 0 or not isinstance(data, dict) or data.get('active') is not True:
-            return UNKNOWN
+        if not isinstance(data, dict) or data.get('active') is not True:
+            return None
         check_values(data)
         users = data.get('users')
         if type(users) is not int or not 0 <= users <= MAX_USERS:
-            return UNKNOWN
-        return f'{timestamp}:{users}'
+            return None
+        return users
     except Exception:
         # Transport and parser errors can include private response data.
-        return UNKNOWN
+        return None
+
+
+def remember(busy):
+    # systemd never runs two samples at once, so the new file's name can be fixed.
+    try:
+        path = os.environ['RUNTIME_DIRECTORY'] + '/last-busy'
+        with open(path + '.new', 'w', encoding='ascii') as state:
+            state.write(str(busy))
+        os.replace(path + '.new', path)
+    except Exception:
+        pass
+
+
+def remembered(timestamp):
+    try:
+        path = os.environ['RUNTIME_DIRECTORY'] + '/last-busy'
+        with open(path, encoding='ascii') as state:
+            text = state.read(20)
+        if re.fullmatch('[1-9][0-9]{0,18}', text) and int(text) <= timestamp:
+            return int(text)
+        # A time after this sample is from a clock that has since been set
+        # back. Left in place, it would count as a visit once the clock passed it.
+        os.unlink(path)
+    except Exception:
+        pass
+    return None
+
+
+def sample():
+    timestamp = int(time.time())
+    users = connected_users() if timestamp > 0 else None
+    if users:
+        remember(timestamp)
+    busy = timestamp if users else remembered(timestamp)
+    value = UNKNOWN if users is None else f'{timestamp}:{users}'
+    return value if busy is None else f'{value}:{busy}'
 
 
 def main():

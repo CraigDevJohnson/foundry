@@ -67,11 +67,16 @@ type idleTimer struct {
 
 // readIdleTimer counts from the latest stop asked for in this launch when that
 // is later than the tag, so a stop that failed is tried again only after
-// another full idleStopAfter.
+// another full idleStopAfter. In the same way it counts from the last time the
+// host saw somebody connected, who may have come and gone between two checks or
+// while the schedule was off.
 func readIdleTimer(report status.Report) idleTimer {
 	timer := idleTimer{since: report.Host.IdleSince, unread: report.Host.State == "unknown"}
 	if !timer.since.IsZero() && report.Stop.RequestedAt.After(timer.since) {
 		timer.since = report.Stop.RequestedAt
+	}
+	if !timer.since.IsZero() && report.Host.LastBusy.After(timer.since) {
+		timer.since = report.Host.LastBusy
 	}
 	return timer
 }

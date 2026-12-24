@@ -80,6 +80,8 @@ type Observation struct {
 // started it, which EC2 resets on every start; it is zero when EC2 gave none.
 // StopCommand and StopRequested are the host's stop tags, empty when absent.
 // Users is the latest fresh count from this launch, nil when unknown.
+// LastBusy is when the host last saw somebody connected in this launch, however
+// old the count is; it is zero when there is no such time.
 // IdleSince is the idle timer started in this launch, zero when there is none.
 type HostObservation struct {
 	Observation
@@ -87,6 +89,7 @@ type HostObservation struct {
 	StopCommand   string
 	StopRequested string
 	Users         *uint64
+	LastBusy      time.Time
 	IdleSince     time.Time
 }
 
@@ -166,30 +169,46 @@ func (s *Service) Observe(ctx context.Context) Report {
 		pending.Wait()
 	}
 	finished := s.now().UTC()
-	host.Users = userCount(usersTag, host.LaunchTime, finished)
+	host.Users, host.LastBusy = connectedUsers(usersTag, host.LaunchTime, finished)
 	return Report{Host: host, SSM: ssmObservation, HTTPS: https, Stop: stop, ObservedAt: finished}
 }
 
-var usersTagPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,18}):(0|[1-9][0-9]{0,15})$`)
+// usersTagPattern is what the host's sampler publishes: when it sampled and the
+// count, or "unknown", then the last time it saw somebody if it has one. Any
+// other text in that last place is matched but not captured, so it is ignored
+// and leaves the count as it is.
+var usersTagPattern = regexp.MustCompile(`^(?:unknown|(0|[1-9][0-9]{0,18}):(0|[1-9][0-9]{0,15}))(?::(?:([1-9][0-9]{0,18})|(?s:.*)))?$`)
 
-func userCount(tag string, launched, finished time.Time) *uint64 {
+// connectedUsers reads the sampler's tag into HostObservation's Users and
+// LastBusy.
+func connectedUsers(tag string, launched, finished time.Time) (*uint64, time.Time) {
 	fields := usersTagPattern.FindStringSubmatch(tag)
-	if fields == nil || launched.IsZero() {
-		return nil
+	if fields == nil {
+		return nil, time.Time{}
 	}
-	seconds, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil || seconds > finished.Unix() {
-		return nil
-	}
-	sampled := time.Unix(seconds, 0)
-	if sampled.Before(launched) || finished.Sub(sampled) > 30*time.Second {
-		return nil
+	sampled, lastBusy := sampledAt(fields[1], launched, finished), sampledAt(fields[3], launched, finished)
+	if sampled.IsZero() || finished.Sub(sampled) > 30*time.Second {
+		return nil, lastBusy
 	}
 	users, err := strconv.ParseUint(fields[2], 10, 53) // Exact in JavaScript.
 	if err != nil {
-		return nil
+		return nil, lastBusy
 	}
-	return &users
+	return &users, lastBusy
+}
+
+// sampledAt reads one of the sampler's times, in Unix seconds. It is zero for
+// one from before EC2 last started the host or after the observation finished.
+func sampledAt(field string, launched, finished time.Time) time.Time {
+	seconds, err := strconv.ParseInt(field, 10, 64)
+	if err != nil || launched.IsZero() || seconds > finished.Unix() {
+		return time.Time{}
+	}
+	at := time.Unix(seconds, 0).UTC()
+	if at.Before(launched) {
+		return time.Time{}
+	}
+	return at
 }
 
 // idleSince reads the idle timer. As with a stop, one from before EC2 last

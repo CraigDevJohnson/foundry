@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -132,12 +134,14 @@ type awsHost struct {
 	state    string
 	launched time.Time
 	tags     map[string]string
-	// users is the count the host's sampler has just published, or nil.
-	users   *uint64
-	page    status.HTTPSObservation
-	stop    ssmtypes.CommandInvocationStatus
-	stops   []*ssm.SendCommandInput
-	started time.Time
+	// users is the count the host's sampler has just published, or nil when it
+	// had none. lastBusy is the last time it saw somebody, or zero.
+	users    *uint64
+	lastBusy time.Time
+	page     status.HTTPSObservation
+	stop     ssmtypes.CommandInvocationStatus
+	stops    []*ssm.SendCommandInput
+	started  time.Time
 
 	describeErr, sendErr, tagErr error
 
@@ -176,9 +180,14 @@ func (f *awsHost) DescribeInstances(context.Context, *ec2.DescribeInstancesInput
 	for key, value := range f.tags {
 		host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String(key), Value: aws.String(value)})
 	}
+	sample := "unknown"
 	if f.users != nil {
-		host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:users"), Value: aws.String(fmt.Sprintf("%d:%d", f.clock.Unix(), *f.users))})
+		sample = fmt.Sprintf("%d:%d", f.clock.Unix(), *f.users)
 	}
+	if !f.lastBusy.IsZero() {
+		sample += fmt.Sprintf(":%d", f.lastBusy.Unix())
+	}
+	host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:users"), Value: aws.String(sample)})
 	return out, nil
 }
 
@@ -346,6 +355,51 @@ func TestAConnectedUserResetsTheIdleTimer(t *testing.T) {
 	f.wantStops(0)
 	f.check(5 * time.Minute)
 	f.wantStops(1)
+}
+
+// Somebody connects after the look at 55 minutes and leaves 20 seconds before
+// the one at 60. The hour counts from when they left.
+func TestAVisitBetweenTwoChecksRestartsTheHour(t *testing.T) {
+	f := newAWSHost(t)
+	f.check(0)
+	f.checkFor(55 * time.Minute)
+	f.lastBusy = f.clock.Add(5*time.Minute - 20*time.Second)
+	f.check(5 * time.Minute)
+	f.wantStops(0)
+	f.wantTimer(f.started)
+	f.checkFor(55 * time.Minute)
+	f.wantStops(0)
+	f.check(5 * time.Minute)
+	f.wantStops(1)
+}
+
+// The schedule is off for 80 minutes, and people play for an hour of them.
+func TestPlayDuringAPauseRestartsTheHour(t *testing.T) {
+	f := newAWSHost(t)
+	f.check(0)
+	f.lastBusy = f.clock.Add(80 * time.Minute)
+	f.check(85 * time.Minute)
+	f.checkFor(50 * time.Minute)
+	f.wantStops(0)
+	f.check(5 * time.Minute)
+	f.wantStops(1)
+}
+
+// A visit from before the timer started never brings the stop forward, and
+// one from before a failed stop doesn't shorten the wait after it.
+func TestAnEarlierVisitLeavesTheTimerAlone(t *testing.T) {
+	f := newAWSHost(t)
+	f.lastBusy = f.clock.Add(-10 * time.Minute)
+	f.check(0)
+	f.checkFor(55 * time.Minute)
+	f.wantStops(0)
+	f.check(5 * time.Minute)
+	f.wantStops(1)
+	f.stop, f.lastBusy = ssmtypes.CommandInvocationStatusFailed, f.clock.Add(-5*time.Minute)
+	f.checkFor(55 * time.Minute)
+	f.wantStops(1)
+	f.check(5 * time.Minute)
+	f.wantStops(2)
 }
 
 func TestAnUnreadableStatusNeverStopsTheHost(t *testing.T) {
@@ -545,7 +599,17 @@ func TestIdleStopAt(t *testing.T) {
 		{"no world open", func(f *awsHost) { f.users, f.page = nil, setupScreen }, "2026-12-24T03:20:00Z"},
 		{"count missing since the check", func(f *awsHost) { f.users = nil }, ""},
 		{"someone joined since the check", func(f *awsHost) { f.users = aws.Uint64(1) }, ""},
+		{"a visit since the timer started", func(f *awsHost) { f.lastBusy = f.clock.Add(-3 * time.Minute) }, "2026-12-24T03:27:00Z"},
+		{"a visit that ended with the world closed", func(f *awsHost) {
+			f.users, f.page, f.lastBusy = nil, setupScreen, f.clock.Add(-3*time.Minute)
+		}, "2026-12-24T03:27:00Z"},
+		{"a visit before the timer started", func(f *awsHost) { f.lastBusy = f.clock.Add(-15 * time.Minute) }, "2026-12-24T03:20:00Z"},
+		{"a visit after a failed stop", func(f *awsHost) {
+			f.recordStop(ssmtypes.CommandInvocationStatusFailed)
+			f.lastBusy = f.clock.Add(-3 * time.Minute)
+		}, "2026-12-24T03:27:00Z"},
 		{"no timer", func(f *awsHost) { f.tags["foundry:idle-since"] = "" }, ""},
+		{"no timer after a visit", func(f *awsHost) { f.tags["foundry:idle-since"], f.lastBusy = "", f.clock.Add(-3*time.Minute) }, ""},
 		{"timer from an earlier launch", func(f *awsHost) { f.launched = f.clock.Add(-time.Second) }, ""},
 		{"host stopped", func(f *awsHost) { f.state = "stopped" }, ""},
 		{"stop under way", func(f *awsHost) { f.recordStop(ssmtypes.CommandInvocationStatusInProgress) }, ""},
@@ -568,6 +632,43 @@ func TestIdleStopAt(t *testing.T) {
 				t.Errorf("the player route answered idle_stop_at %s", got)
 			}
 		})
+	}
+}
+
+// Both status routes answer the same fields with a last-busy time as without
+// one, and nothing repeats that time.
+func TestLastBusyIsNeverAnsweredOrLogged(t *testing.T) {
+	fieldNames := func(f *awsHost, path string) []string {
+		answer := f.ask(path)
+		var checks map[string]json.RawMessage
+		if err := json.Unmarshal(answer["checks"], &checks); err != nil {
+			t.Fatal(err)
+		}
+		return append(slices.Sorted(maps.Keys(answer)), slices.Sorted(maps.Keys(checks))...)
+	}
+	without, with := newAWSHost(t), newAWSHost(t)
+	for _, f := range []*awsHost{without, with} {
+		f.check(0)
+		f.clock = f.clock.Add(10 * time.Minute)
+	}
+	with.lastBusy = with.clock.Add(-7 * time.Second)
+	for _, path := range []string{"/server", "/admin/server"} {
+		if got, want := fieldNames(with, path), fieldNames(without, path); !slices.Equal(got, want) {
+			t.Errorf("%s answers %v, want %v", path, got, want)
+		}
+		for name, value := range with.ask(path) {
+			for _, private := range []string{strconv.FormatInt(with.lastBusy.Unix(), 10), with.lastBusy.Format(time.RFC3339)} {
+				if strings.Contains(string(value), private) {
+					t.Errorf("%s answers the last-busy time in %s: %s", path, name, value)
+				}
+			}
+		}
+	}
+	with.check(5 * time.Minute)
+	for _, private := range []string{strconv.FormatInt(with.lastBusy.Unix(), 10), with.lastBusy.Format("15:04:05"), "busy"} {
+		if strings.Contains(with.logs.String(), private) {
+			t.Errorf("%q logged: %s", private, &with.logs)
+		}
 	}
 }
 

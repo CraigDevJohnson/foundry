@@ -1,9 +1,11 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import os
 from pathlib import Path
 import runpy
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -14,6 +16,7 @@ PROGRAM = Path(__file__).resolve().parents[1] / 'infra/templates/foundry-users.p
 INSTANCE = 'i-0123456789abcdef0'
 OK = b'HTTP/1.1 200 OK\r\n'
 EMPTY = b'{"active":true,"users":0}'
+BUSY = b'{"active":true,"users":2}'
 
 
 def chunked(body):
@@ -21,7 +24,16 @@ def chunked(body):
 
 
 class UserSamplerTests(unittest.TestCase):
-    def invoke(self, reply, expected='unknown', *, args=(INSTANCE,), error=None):
+    def setUp(self):
+        # systemd names the unit's runtime directory in this variable.
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
+        self.runtime = Path(runtime.name)
+        environment = patch.dict(os.environ, RUNTIME_DIRECTORY=runtime.name)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def invoke(self, reply, expected='unknown', *, args=(INSTANCE,), error=None, now=1700000000.5):
         out, err = io.StringIO(), io.StringIO()
         attempts, requests = [], []
         connect = socket.socket.connect
@@ -56,7 +68,7 @@ class UserSamplerTests(unittest.TestCase):
                     except (BrokenPipeError, ConnectionResetError):
                         pass
 
-            with patch('sys.argv', [str(PROGRAM), *args]), patch('time.time', return_value=1700000000.5) as clock, \
+            with patch('sys.argv', [str(PROGRAM), *args]), patch('time.time', return_value=now) as clock, \
                     patch('socket.socket.connect', local_only), patch('subprocess.run', side_effect=error) as aws, \
                     redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as result:
                 if reply is not None:
@@ -88,9 +100,68 @@ class UserSamplerTests(unittest.TestCase):
     def test_count_without_world_and_with_private_fields(self):
         self.invoke(OK + b'\r\n' + EMPTY, '1700000000:0')
         self.invoke(OK + b'\r\n{\n\t"active":true,"users":1,"world":"private","players":["secret"]}\r\n',
-                    '1700000000:1')
-        self.invoke(OK + b'\r\n{"active":true,"users":9007199254740991}', '1700000000:9007199254740991',
+                    '1700000000:1:1700000000')
+        self.invoke(OK + b'\r\n{"active":true,"users":9007199254740991}', '1700000000:9007199254740991:1700000000',
                     args=('i-0123abcd',))
+
+    def test_last_busy_time_outlives_the_visit(self):
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000000:0')
+        self.invoke(OK + b'\r\n' + BUSY, '1700000010:2:1700000010', now=1700000010)
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000020:0:1700000010', now=1700000020)
+        self.invoke(None, 'unknown:1700000010', now=1700000030)
+        self.invoke(OK + b'\r\n{"active":false,"users":0}', 'unknown:1700000010', now=1700000040)
+        self.invoke(OK + b'\r\n' + BUSY, '1700000050:2:1700000050', now=1700000050)
+        self.invoke(OK + b'\r\n' + EMPTY, '1700003650:0:1700000050', now=1700003650)
+
+    def test_last_busy_time_survives_a_failed_publish(self):
+        self.invoke(OK + b'\r\n' + BUSY, '1700000000:2:1700000000', error=subprocess.TimeoutExpired('private', 5))
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0:1700000000', now=1700000010)
+
+    def test_a_reboot_forgets_the_last_busy_time(self):
+        self.invoke(OK + b'\r\n' + BUSY, '1700000000:2:1700000000')
+        for state in self.runtime.iterdir():
+            state.unlink()
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0', now=1700000010)
+        self.invoke(None, now=1700000020)
+
+    def test_unusable_state_means_no_last_busy_time(self):
+        self.invoke(OK + b'\r\n' + BUSY, '1700000000:2:1700000000')
+        state, = self.runtime.iterdir()
+        for content in (b'', b'private', b'-1700000000', b'+1700000000', b'01700000000', b'1700000000.5',
+                        b'1700000000:1', b'1700000000\n1', b' 1700000000', '١٧٠٠٠٠٠٠٠٠'.encode(), b'\xff',
+                        b'1700000011', b'9' * 5000, b'0'):
+            with self.subTest(content=content[:20]):
+                state.write_bytes(content)
+                self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0', now=1700000010)
+                self.invoke(None, now=1700000010)
+        state.unlink(missing_ok=True)
+        state.mkdir()
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0', now=1700000010)
+        # This sample's own time needs no file.
+        self.invoke(OK + b'\r\n' + BUSY, '1700000010:2:1700000010', now=1700000010)
+
+    def test_a_time_from_a_clock_set_back_never_counts(self):
+        self.invoke(OK + b'\r\n' + BUSY, '1700003000:2:1700003000', now=1700003000)
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0', now=1700000010)
+        self.invoke(OK + b'\r\n' + EMPTY, '1700003010:0', now=1700003010)
+
+    def test_no_runtime_directory_still_publishes(self):
+        for value in (None, str(self.runtime / 'missing')):
+            with self.subTest(value=value), patch.dict(os.environ):
+                os.environ.pop('RUNTIME_DIRECTORY')
+                if value is not None:
+                    os.environ['RUNTIME_DIRECTORY'] = value
+                self.invoke(OK + b'\r\n' + BUSY, '1700000000:2:1700000000')
+                self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0', now=1700000010)
+
+    def test_an_interrupted_write_keeps_the_last_state(self):
+        self.invoke(OK + b'\r\n' + BUSY, '1700000000:2:1700000000')
+        with patch('os.replace', side_effect=OSError('private')):
+            self.invoke(OK + b'\r\n' + BUSY, '1700000010:2:1700000010', now=1700000010)
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000020:0:1700000000', now=1700000020)
+        # What it left behind doesn't stop the next write or pile up.
+        self.invoke(OK + b'\r\n' + BUSY, '1700000030:2:1700000030', now=1700000030)
+        self.assertEqual([state.read_text() for state in self.runtime.iterdir()], ['1700000030'])
 
     def test_unreliable_readings_invalidate_the_tag(self):
         for body in (

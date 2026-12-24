@@ -285,7 +285,6 @@ func TestObservedUsers(t *testing.T) {
 		{"signed", []string{stamp + ":+1"}, testLaunch, testNow, nil},
 		{"padded", []string{stamp + ":01"}, testLaunch, testNow, nil},
 		{"fraction", []string{stamp + ":1.5"}, testLaunch, testNow, nil},
-		{"trailing data", []string{fresh + ":3"}, testLaunch, testNow, nil},
 		{"unsafe integer", []string{stamp + ":9007199254740992"}, testLaunch, testNow, nil},
 		{"oversized", []string{fresh + strings.Repeat("0", 1024)}, testLaunch, testNow, nil},
 	} {
@@ -309,6 +308,67 @@ func TestObservedUsers(t *testing.T) {
 			}
 			if got := r.Host.Users; (got == nil) != (test.want == nil) || aws.ToUint64(got) != aws.ToUint64(test.want) {
 				t.Errorf("users=%d (present=%t), want %d (present=%t)", aws.ToUint64(got), got != nil, aws.ToUint64(test.want), test.want != nil)
+			}
+		})
+	}
+}
+
+// The last time the sampler saw a user is the tag's optional last field. It
+// counts only when it is a time from this launch that has passed, and whatever
+// it holds, the count reads as it does without it.
+func TestObservedLastBusy(t *testing.T) {
+	unix := func(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
+	busy := testLaunch.Add(time.Minute).UTC()
+	fresh, stale := unix(testNow)+":0", unix(testNow.Add(-31*time.Second))+":0"
+	zero := aws.Uint64(0)
+	for _, test := range []struct {
+		name   string
+		tags   []string
+		launch time.Time
+		users  *uint64
+		want   time.Time
+	}{
+		{"absent", []string{fresh}, testLaunch, zero, time.Time{}},
+		{"earlier in this launch", []string{fresh + ":" + unix(busy)}, testLaunch, zero, busy},
+		{"at launch", []string{fresh + ":" + unix(testLaunch)}, testLaunch, zero, testLaunch.UTC()},
+		{"this sample", []string{unix(testNow) + ":2:" + unix(testNow)}, testLaunch, aws.Uint64(2), testNow},
+		{"stale count", []string{stale + ":" + unix(busy)}, testLaunch, nil, busy},
+		{"failed reading", []string{"unknown:" + unix(busy)}, testLaunch, nil, busy},
+		{"failed reading without one", []string{"unknown"}, testLaunch, nil, time.Time{}},
+		{"previous launch", []string{fresh + ":" + unix(testLaunch.Add(-time.Second))}, testLaunch, zero, time.Time{}},
+		{"future", []string{fresh + ":" + unix(testNow.Add(time.Second))}, testLaunch, zero, time.Time{}},
+		{"empty", []string{fresh + ":"}, testLaunch, zero, time.Time{}},
+		{"text", []string{fresh + ":private"}, testLaunch, zero, time.Time{}},
+		{"signed", []string{fresh + ":+" + unix(busy)}, testLaunch, zero, time.Time{}},
+		{"padded", []string{fresh + ":0" + unix(busy)}, testLaunch, zero, time.Time{}},
+		{"fraction", []string{fresh + ":" + unix(busy) + ".5"}, testLaunch, zero, time.Time{}},
+		{"overflow", []string{fresh + ":9223372036854775808"}, testLaunch, zero, time.Time{}},
+		{"far future", []string{fresh + ":9223372036854775807"}, testLaunch, zero, time.Time{}},
+		{"fourth field", []string{fresh + ":" + unix(busy) + ":1"}, testLaunch, zero, time.Time{}},
+		{"second line", []string{fresh + ":" + unix(busy) + "\n"}, testLaunch, zero, time.Time{}},
+		{"failed reading, future", []string{"unknown:" + unix(testNow.Add(time.Second))}, testLaunch, nil, time.Time{}},
+		{"malformed count", []string{unix(testNow) + ":-1:" + unix(busy)}, testLaunch, nil, time.Time{}},
+		{"no launch time", []string{fresh + ":" + unix(busy)}, time.Time{}, nil, time.Time{}},
+		{"duplicate", []string{fresh + ":" + unix(busy), fresh + ":" + unix(busy)}, testLaunch, nil, time.Time{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := testService(t)
+			s.EC2 = ec2Func(func(context.Context, *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+				out := hostOutput("running")
+				host := &out.Reservations[0].Instances[0]
+				host.LaunchTime = aws.Time(test.launch)
+				for _, value := range test.tags {
+					host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:users"), Value: aws.String(value)})
+				}
+				return out, nil
+			})
+			s.Now = func() time.Time { return testNow }
+			host := s.Observe(t.Context()).Host
+			if host.LastBusy != test.want {
+				t.Errorf("last busy %v, want %v", host.LastBusy, test.want)
+			}
+			if got := host.Users; (got == nil) != (test.users == nil) || aws.ToUint64(got) != aws.ToUint64(test.users) {
+				t.Errorf("users=%d (present=%t), want %d (present=%t)", aws.ToUint64(got), got != nil, aws.ToUint64(test.users), test.users != nil)
 			}
 		})
 	}

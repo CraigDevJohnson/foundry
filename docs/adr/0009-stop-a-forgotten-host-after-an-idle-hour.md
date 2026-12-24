@@ -78,9 +78,13 @@ host would then keep running.
 
 - The count is up to 30 seconds old, so somebody who joins in the last moment
   before the stop can be disconnected. They can start the host again.
-- The check looks once every five minutes. Somebody who connects and leaves
-  between two looks does not restart the timer, so the host can stop less than
-  an hour after they left. A person connected at a look is never stopped.
+- The check looks once every five minutes, and a look alone would miss somebody
+  who connects and leaves in between. So the host also reports the last time it
+  saw somebody connected, and the 60 minutes count from then when that is later
+  than the timer ([#101](https://github.com/CraigDevJohnson/foundry/issues/101)).
+  The same covers play while the rule was disabled. The host looks every ten
+  seconds, so it can still miss a shorter visit. It forgets the time when it
+  reboots. A person connected at a look is never stopped.
 - Somebody preparing without being connected, such as a GM who is logged out
   of the world, counts as nobody.
 - Foundry down for an hour on a running host counts as idle, after a crash or

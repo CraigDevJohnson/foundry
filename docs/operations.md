@@ -213,8 +213,10 @@ has the reasons, and the [status API](status-api.md#the-idle-check) every rule.
 
 - **Counts as idle:** zero connected users, no world open, Foundry on its
   setup or license screen, or Foundry down while nginx answers.
-- **Starts the hour again:** somebody who is connected at a check, a check that
-  can't tell, or a new start of the host.
+- **Starts the hour again:** somebody who connects, a check that can't tell, or
+  a new start of the host. Somebody who came and went between two checks counts
+  too, from when they left. The host looks every ten seconds, so it can miss a
+  shorter visit.
 - **After a failed stop** the host stays on, and the next stop comes 60 minutes
   after the failed one.
 
@@ -237,10 +239,15 @@ aws events enable-rule --profile workloads-admin --name foundry-idle-stop
 ```
 
 Turn it on again when the work is done. A Deploy apply turns it on too, because
-OpenTofu keeps the rule enabled. A pause leaves a running timer as it is.
-Foundry Admin still shows its time meanwhile, and the first check after the
-pause can stop an idle host at once. To give the host a fresh hour, end the
-timer before turning the rule on again. This changes AWS too:
+OpenTofu keeps the rule enabled. A pause leaves a running timer as it is, and
+Foundry Admin still shows its time meanwhile. If somebody connected to the
+world during the pause, the hour counts from when the last of them left.
+
+If nobody connected during the pause, or the host rebooted after they left, the
+timer still counts from before the pause, and the first check after it can stop
+the host at once. An open world with nobody in it does not count as a visit. To
+give the host a fresh hour then, end the timer before turning the rule on
+again. This changes AWS too:
 
 ```sh
 aws ec2 create-tags --profile workloads-admin --resources i-05dfb9abbc1caac32 \
@@ -411,9 +418,16 @@ The sampler writes one EC2 tag, `foundry:users`, on its own instance.
 The value is `<Unix seconds>:<count>` for a valid active world or
 `unknown` if the read fails, exceeds two seconds or 64 KiB, or lacks
 a valid count. A failed write can leave the last tag in place. The
-[admin route](status-api.md#get-adminserver) accepts it for at most
+[admin route](status-api.md#get-adminserver) accepts the count for at most
 30 seconds. Anyone with AWS access to the instance tags or corresponding
 audit records may see these numbers. No names or game identifiers are sent.
+
+Once the sampler has seen somebody connected, it adds the last time it did, in
+Unix seconds: `<Unix seconds>:<count>:<last busy>`, or `unknown:<last busy>`.
+The [idle stop](#idle-stop) counts its hour from that time when it is later
+than the timer. The sampler keeps
+it in `/run/foundry-users`, so a reboot forgets it. If that file is missing or
+damaged, the tag has no last time and the count works as before.
 
 To enable this on an existing host, follow these steps in order.
 
@@ -429,6 +443,15 @@ To enable this on an existing host, follow these steps in order.
    uses the admin route, compare the count with a known connection in an
    open world. After logout, leave the world open and check for zero.
    Verify that the player response omits `users` in both cases.
+
+A host whose sampler doesn't send the last time yet needs steps 2 and 3 again,
+in that order. The Deploy updates the controllers. The host keeps its old
+sampler until the next **proxy** run, and the new controllers read its tag as
+before. The other order breaks the count: an older controller reads the longer
+tag as no count. With a world open, its idle check then fails, and
+`foundry-idle-check-failed` fires after two checks. To test it, wait until
+Foundry Admin shows a stop time. Then connect for about 15 seconds and leave
+before the next check. The time moves to an hour after you left.
 
 If the count stays unknown, check `systemctl list-timers foundry-users.timer`
 and `systemctl show foundry-users.service -p Result` on the host. A successful
