@@ -1,21 +1,24 @@
 // The Foundry controller: it answers The Lobby's site with the host's status,
 // and starts and stops the host when the site asks (ADR 0005, ADR 0006). On
-// Lambda it serves through the Function URL adapter (payload format 2.0);
-// anywhere else it listens on a local port with the caller's own AWS
-// credentials.
+// Lambda it serves through the Function URL adapter (payload format 2.0), and
+// runs the idle check when EventBridge's schedule asks (ADR 0009); anywhere
+// else it listens on a local port with the caller's own AWS credentials.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -37,7 +40,7 @@ func main() {
 	}
 
 	if os.Getenv("AWS_LAMBDA_RUNTIME_API") != "" {
-		lambda.Start(lambdaurl.Wrap(handler))
+		lambda.Start(function(lambdaurl.Wrap(handler.Router()), handler.CheckIdle))
 		return
 	}
 	addr, err := listenAddr(os.Getenv)
@@ -45,7 +48,7 @@ func main() {
 		log.Error("invalid_configuration", "err", err)
 		os.Exit(1)
 	}
-	srv := &http.Server{Addr: addr, Handler: localOnly(handler), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: localOnly(handler.Router()), ReadHeaderTimeout: 5 * time.Second}
 	log.Info("listening", "addr", "http://"+addr)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Error("serve", "err", err)
@@ -53,9 +56,31 @@ func main() {
 	}
 }
 
-// newHandler reads the configuration and builds the routes. It makes no AWS
+// idleCheckEvent is the whole input the foundry-idle-stop schedule sends
+// (infra/controller.tf).
+var idleCheckEvent = map[string]string{"foundry": "idle-check"}
+
+// function is what Lambda runs. Only an event that is exactly idleCheckEvent
+// runs the idle check. AWS builds a Function URL's event around the request, so
+// nothing a caller of the URL sends can be that event.
+func function(serve func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error), checkIdle func(context.Context)) func(context.Context, json.RawMessage) (any, error) {
+	return func(ctx context.Context, payload json.RawMessage) (any, error) {
+		var fields map[string]string
+		if err := json.Unmarshal(payload, &fields); err == nil && maps.Equal(fields, idleCheckEvent) {
+			checkIdle(ctx)
+			return nil, nil
+		}
+		var request events.LambdaFunctionURLRequest
+		if err := json.Unmarshal(payload, &request); err != nil {
+			return nil, err
+		}
+		return serve(ctx, request)
+	}
+}
+
+// newHandler reads the configuration and builds the controller. It makes no AWS
 // call: credentials are resolved on the first observation.
-func newHandler(ctx context.Context, getenv func(string) string, log *slog.Logger) (http.Handler, error) {
+func newHandler(ctx context.Context, getenv func(string) string, log *slog.Logger) (*api.Handler, error) {
 	target, err := status.ConfigFromEnvironment(getenv)
 	if err != nil {
 		return nil, err
@@ -78,10 +103,10 @@ func newHandler(ctx context.Context, getenv func(string) string, log *slog.Logge
 		Commands: ssmClient,
 	}
 	change := &control.Service{InstanceID: target.InstanceID, EC2: ec2Client, SSM: ssmClient}
-	return (&api.Handler{
+	return &api.Handler{
 		Status: service, Change: change, JoinURL: target.HTTPSURL,
 		SiteSession: site, FunctionName: getenv("AWS_LAMBDA_FUNCTION_NAME"), Log: log,
-	}).Router(), nil
+	}, nil
 }
 
 // localOnly guards the local listener, which acts with the developer's own AWS

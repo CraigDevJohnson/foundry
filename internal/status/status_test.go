@@ -314,6 +314,37 @@ func TestObservedUsers(t *testing.T) {
 	}
 }
 
+// The idle timer counts only when its tag holds a time from this launch.
+func TestObservedIdleSince(t *testing.T) {
+	for _, test := range []struct {
+		name, tag string
+		launch    time.Time
+		want      time.Time
+	}{
+		{"this launch", "2026-10-13T18:01:00Z", testLaunch, testNow.Add(-2*time.Minute - 12*time.Second)},
+		{"another zone", "2026-10-13T11:01:00-07:00", testLaunch, testNow.Add(-2*time.Minute - 12*time.Second)},
+		{"at launch", "2026-10-13T18:00:00Z", testLaunch, testLaunch.UTC()},
+		{"previous launch", "2026-10-13T17:59:59Z", testLaunch, time.Time{}},
+		{"no launch time", "2026-10-13T18:01:00Z", time.Time{}, time.Time{}},
+		{"cleared", "", testLaunch, time.Time{}},
+		{"not a time", "1791914460", testLaunch, time.Time{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := testService(t)
+			s.EC2 = ec2Func(func(context.Context, *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+				out := hostOutput("running")
+				host := &out.Reservations[0].Instances[0]
+				host.LaunchTime = aws.Time(test.launch)
+				host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:idle-since"), Value: aws.String(test.tag)})
+				return out, nil
+			})
+			if got := s.Observe(t.Context()).Host.IdleSince; got != test.want {
+				t.Errorf("idle since %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestUncertainHostRecords(t *testing.T) {
 	duplicate := hostOutput("running")
 	duplicate.Reservations = append(duplicate.Reservations, duplicate.Reservations[0])

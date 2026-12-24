@@ -2,6 +2,8 @@
 // it, with requests signed for the function's AWS_IAM Function URL (the-lobby
 // ADR 0006, ADR 0005 here). It reports the host's status, and starts and stops
 // the host on request (ADR 0006 here). docs/status-api.md is the contract.
+// It also holds the idle check (idle.go), which EventBridge runs and no route
+// reaches (ADR 0009 here).
 package api
 
 import (
@@ -62,10 +64,12 @@ type Observer interface {
 	Observe(context.Context) status.Report
 }
 
-// Changer starts the host or sends it the stop, as control.Service does.
+// Changer starts the host, sends it the stop or writes its idle timer, as
+// control.Service does.
 type Changer interface {
 	Start(context.Context) (string, error)
-	Stop(context.Context) (string, error)
+	Stop(ctx context.Context, comment string) (string, error)
+	RecordIdleSince(context.Context, time.Time) error
 }
 
 // Handler serves status, start, stop and health checks.
@@ -146,8 +150,11 @@ type serverStatus struct {
 	State     string `json:"state"`
 	JoinURL   string `json:"join_url"`
 	StartedAt string `json:"started_at,omitempty"`
-	CheckedAt string `json:"checked_at"`
-	Checks    checks `json:"checks"`
+	// IdleStopAt tells a reader that nobody is connected, so only the admin
+	// route sets it.
+	IdleStopAt string `json:"idle_stop_at,omitempty"`
+	CheckedAt  string `json:"checked_at"`
+	Checks     checks `json:"checks"`
 }
 
 // checks are the raw observation states, without their reasons.
@@ -178,7 +185,7 @@ func (h *Handler) adminServer(w http.ResponseWriter, r *http.Request) {
 	h.readStatus(w, r, true)
 }
 
-func (h *Handler) readStatus(w http.ResponseWriter, r *http.Request, includeUsers bool) {
+func (h *Handler) readStatus(w http.ResponseWriter, r *http.Request, admin bool) {
 	timeout := h.Timeout
 	if timeout <= 0 {
 		timeout = ObserveTimeout
@@ -194,8 +201,13 @@ func (h *Handler) readStatus(w http.ResponseWriter, r *http.Request, includeUser
 	state := State(report)
 	h.logReport(r.Context(), report, state)
 	answer := h.answer(report, state)
-	if includeUsers && state == Ready {
-		answer.Checks.Users = report.Host.Users
+	if admin {
+		if state == Ready {
+			answer.Checks.Users = report.Host.Users
+		}
+		if at, ok := idleStopAt(report); ok {
+			answer.IdleStopAt = at.Format(time.RFC3339)
+		}
 	}
 	writeJSON(w, http.StatusOK, answer)
 }
@@ -243,13 +255,19 @@ func State(report status.Report) string {
 		if report.HTTPS.State == "responding" {
 			return Ready
 		}
-		launched := report.Host.LaunchTime
-		if !launched.IsZero() && report.ObservedAt.Sub(launched) < bootGrace {
+		if booting(report) {
 			return Starting
 		}
 		return Unresponsive
 	}
 	return Unknown
+}
+
+// booting says whether EC2 started the host so recently that a join page that
+// does not answer is expected.
+func booting(report status.Report) bool {
+	launched := report.Host.LaunchTime
+	return !launched.IsZero() && report.ObservedAt.Sub(launched) < bootGrace
 }
 
 // stopUnderWay says whether a stop sent since EC2 last started the host is
@@ -376,27 +394,36 @@ func (h *Handler) stop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "starting"})
 		return
 	}
-	command, err := h.Change.Stop(ctx)
-	switch {
-	case errors.Is(err, control.ErrAgentOffline):
+	command, err := h.Change.Stop(ctx, "Stop requested through The Lobby")
+	if errors.Is(err, control.ErrAgentOffline) {
 		h.logChange(ctx, slog.LevelInfo, "stop", "refused_agent_offline", who, report)
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "agent_offline"})
 		return
+	}
+	if !h.logStop(ctx, who, report, command, err) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "stop_failed"})
+		return
+	}
+	sent := report
+	sent.ObservedAt = h.now().UTC()
+	sent.Stop = status.StopObservation{Observation: status.Observation{State: "in_progress", Reason: "sent"}, RequestedAt: sent.ObservedAt}
+	writeJSON(w, http.StatusAccepted, h.answer(sent, State(sent)))
+}
+
+// logStop logs how sending a stop went, and says whether it was sent.
+func (h *Handler) logStop(ctx context.Context, who asker, report status.Report, command string, err error) bool {
+	switch {
 	case errors.Is(err, control.ErrStopNotRecorded):
 		// The stop is under way, but until the host powers off the status
 		// can't show it, nor hold off a second stop.
 		h.logChange(ctx, slog.LevelError, "stop", "sent_not_recorded", who, report, "command_id", command, "err", err.Error())
 	case err != nil:
 		h.logChange(ctx, slog.LevelError, "stop", "failed", who, report, "err", err.Error())
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "stop_failed"})
-		return
+		return false
 	default:
 		h.logChange(ctx, slog.LevelInfo, "stop", "sent", who, report, "command_id", command)
 	}
-	sent := report
-	sent.ObservedAt = h.now().UTC()
-	sent.Stop = status.StopObservation{Observation: status.Observation{State: "in_progress", Reason: "sent"}, RequestedAt: sent.ObservedAt}
-	writeJSON(w, http.StatusAccepted, h.answer(sent, State(sent)))
+	return true
 }
 
 // stopsKnown says whether the stop recorded on the host since EC2 last
@@ -490,19 +517,27 @@ func (h *Handler) logChange(ctx context.Context, level slog.Level, action, outco
 	}
 	if outcome == "failed" || outcome == "sent_not_recorded" {
 		// Separate dimension sets let one alarm per function count both actions.
-		attributes = append(attributes,
-			"Action", action, "FunctionName", cmp.Or(h.FunctionName, "local"), "ChangeFailed", 1,
-			"_aws", map[string]any{
-				"Timestamp": h.now().UnixMilli(),
-				"CloudWatchMetrics": []map[string]any{{
-					"Namespace":  "Foundry",
-					"Dimensions": [][]string{{"Action"}, {"FunctionName"}},
-					"Metrics":    []map[string]string{{"Name": "ChangeFailed", "Unit": "Count"}},
-				}},
-			},
-		)
+		attributes = append(attributes, "Action", action)
+		attributes = append(attributes, h.countOne("ChangeFailed", []string{"Action"}, []string{"FunctionName"})...)
 	}
 	h.logAsked(ctx, level, action, outcome, who, append(attributes, extra...)...)
+}
+
+// countOne returns the log attributes that make CloudWatch count one of metric
+// under each set of dimensions (embedded metric format). It names the function
+// itself; the line must carry any other dimension.
+func (h *Handler) countOne(metric string, dimensions ...[]string) []any {
+	return []any{
+		"FunctionName", cmp.Or(h.FunctionName, "local"), metric, 1,
+		"_aws", map[string]any{
+			"Timestamp": h.now().UnixMilli(),
+			"CloudWatchMetrics": []map[string]any{{
+				"Namespace":  "Foundry",
+				"Dimensions": dimensions,
+				"Metrics":    []map[string]string{{"Name": metric, "Unit": "Count"}},
+			}},
+		},
+	}
 }
 
 // logAsked writes a change's log line with who asked, for a change refused
@@ -523,8 +558,18 @@ func (h *Handler) logReport(ctx context.Context, report status.Report, state str
 	if report.Host.State == "unknown" {
 		level = slog.LevelWarn
 	}
+	attributes := append([]any{"state", state}, observed(report)...)
+	if report.CertificateRenewalDue() {
+		level = slog.LevelWarn
+		attributes = append(attributes, "certificate", "renewal_due")
+	}
+	h.Log.Log(ctx, level, "status", attributes...)
+}
+
+// observed is what one observation saw, as log attributes. It leaves the
+// connected count out.
+func observed(report status.Report) []any {
 	attributes := []any{
-		"state", state,
 		"host", report.Host.State, "host_reason", report.Host.Reason,
 		"agent", report.SSM.State, "agent_reason", report.SSM.Reason,
 		"foundry", report.HTTPS.State, "foundry_reason", report.HTTPS.Reason,
@@ -539,11 +584,7 @@ func (h *Handler) logReport(ctx context.Context, report status.Report, state str
 	if expires := report.HTTPS.CertificateExpires; expires != nil {
 		attributes = append(attributes, "certificate_expires", expires.UTC().Format(time.RFC3339))
 	}
-	if report.CertificateRenewalDue() {
-		level = slog.LevelWarn
-		attributes = append(attributes, "certificate", "renewal_due")
-	}
-	h.Log.Log(ctx, level, "status", attributes...)
+	return attributes
 }
 
 // logRequests writes one line per request. It logs the route pattern, not the

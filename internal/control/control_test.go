@@ -258,7 +258,7 @@ func TestStop(t *testing.T) {
 		SSM: sendFunc(func(ctx context.Context, in *ssm.SendCommandInput) (*ssm.SendCommandOutput, error) {
 			if aws.ToString(in.DocumentName) != "foundry-stop" || aws.ToString(in.DocumentVersion) != "$LATEST" ||
 				len(in.InstanceIds) != 1 || in.InstanceIds[0] != instanceID || len(in.Targets) != 0 || len(in.Parameters) != 0 ||
-				aws.ToInt32(in.TimeoutSeconds) != 60 || in.ServiceRoleArn != nil || in.OutputS3BucketName != nil {
+				aws.ToInt32(in.TimeoutSeconds) != 60 || aws.ToString(in.Comment) != "why" || in.ServiceRoleArn != nil || in.OutputS3BucketName != nil {
 				t.Errorf("unscoped stop: %+v", in)
 			}
 			checkDeadline(t, ctx)
@@ -282,7 +282,7 @@ func TestStop(t *testing.T) {
 		}),
 		Now: func() time.Time { return sentAt },
 	}
-	if command, err := s.Stop(context.Background()); command != commandID || err != nil {
+	if command, err := s.Stop(context.Background(), "why"); command != commandID || err != nil {
 		t.Fatalf("%q %v", command, err)
 	}
 }
@@ -306,7 +306,7 @@ func TestStopIsRecordedOnItsOwnTime(t *testing.T) {
 			return &ec2.CreateTagsOutput{}, nil
 		}),
 	}
-	if command, err := s.Stop(ctx); command != commandID || err != nil {
+	if command, err := s.Stop(ctx, "why"); command != commandID || err != nil {
 		t.Fatalf("%q %v", command, err)
 	}
 }
@@ -337,7 +337,7 @@ func TestStopFailures(t *testing.T) {
 					return nil, nil
 				}),
 			}
-			command, err := s.Stop(context.Background())
+			command, err := s.Stop(context.Background(), "why")
 			if command != "" || err == nil || errors.Is(err, ErrStopNotRecorded) || (test.want != nil && !errors.Is(err, test.want)) {
 				t.Fatalf("%q %v", command, err)
 			}
@@ -358,8 +358,40 @@ func TestStopNotRecorded(t *testing.T) {
 			return nil, failure
 		}),
 	}
-	command, err := s.Stop(context.Background())
+	command, err := s.Stop(context.Background(), "why")
 	if command != commandID || !errors.Is(err, ErrStopNotRecorded) || !errors.Is(err, failure) {
 		t.Fatalf("%q %v", command, err)
+	}
+}
+
+// The idle timer is one tag on only the configured host, in UTC with whole
+// seconds, and clearing it writes the empty value: the role can't delete tags.
+func TestRecordIdleSince(t *testing.T) {
+	failure := errors.New("provider failure")
+	for _, test := range []struct {
+		name  string
+		since time.Time
+		want  string
+		err   error
+	}{
+		{"start", sentAt, "2026-10-14T09:30:05Z", nil},
+		{"clear", time.Time{}, "", nil},
+		{"failure", sentAt, "2026-10-14T09:30:05Z", failure},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			writes := 0
+			s := &Service{InstanceID: instanceID, EC2: tagFunc(func(ctx context.Context, in *ec2.CreateTagsInput) (*ec2.CreateTagsOutput, error) {
+				writes++
+				if len(in.Resources) != 1 || in.Resources[0] != instanceID || len(in.Tags) != 1 ||
+					aws.ToString(in.Tags[0].Key) != "foundry:idle-since" || in.Tags[0].Value == nil || *in.Tags[0].Value != test.want {
+					t.Errorf("unscoped timer: %+v", in)
+				}
+				checkDeadline(t, ctx)
+				return &ec2.CreateTagsOutput{}, test.err
+			})}
+			if err := s.RecordIdleSince(t.Context(), test.since); !errors.Is(err, test.err) || writes != 1 {
+				t.Fatalf("writes=%d err=%v", writes, err)
+			}
+		})
 	}
 }

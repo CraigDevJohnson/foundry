@@ -77,9 +77,14 @@ func (u unchanged) Start(context.Context) (string, error) {
 	return "", errors.New("unexpected start")
 }
 
-func (u unchanged) Stop(context.Context) (string, error) {
+func (u unchanged) Stop(context.Context, string) (string, error) {
 	u.t.Error("the host was stopped")
 	return "", errors.New("unexpected stop")
+}
+
+func (u unchanged) RecordIdleSince(context.Context, time.Time) error {
+	u.t.Error("the idle timer was written")
+	return errors.New("unexpected idle timer")
 }
 
 func newServer(observer Observer) (http.Handler, *bytes.Buffer) {

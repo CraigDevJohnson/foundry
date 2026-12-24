@@ -1,7 +1,8 @@
-// Package control changes the Foundry host for The Lobby: it starts the host
-// with EC2, or sends it the stop document, which shuts Foundry down and then
-// powers the host off (ADR 0006). It never waits for either to finish; the
-// status observation (internal/status) follows them from there.
+// Package control changes the Foundry host for The Lobby and the idle check: it
+// starts the host with EC2, or sends it the stop document, which shuts Foundry
+// down and then powers the host off (ADR 0006). It never waits for either to
+// finish; the status observation (internal/status) follows them from there. It
+// also keeps the idle check's timer on the host's tags (ADR 0009).
 package control
 
 import (
@@ -27,7 +28,7 @@ import (
 // it under way until then.
 const deliveryTimeoutSeconds = 60
 
-// RecordTimeout bounds writing a sent stop to the host's tags. It runs on its
+// RecordTimeout bounds writing the host's tags. For a sent stop it runs on its
 // own time, not what is left of the request's: once the stop is sent, the
 // status can follow it, and hold off a second one, only if it is recorded.
 // The 6 seconds a change gets plus this stay inside the function's 10.
@@ -112,21 +113,22 @@ func startedElsewhere(state string) bool {
 }
 
 // Stop sends the stop document to the host, records it on the host's tags
-// for the status to follow, and returns the command's ID. The document takes
-// no parameters, so nothing here can change what runs. It is sent once:
+// for the status to follow, and returns the command's ID. The comment says who
+// asked, in Systems Manager's own record. The document takes no parameters, so
+// nothing here can change what runs. It is sent once:
 // SendCommand has no idempotency token, so a retry after an answer that was
 // lost could send a second stop. The record gets RecordTimeout of its own,
 // even when ctx has run out or been cancelled. When only the record fails,
 // the ID comes back with ErrStopNotRecorded: the stop is under way
 // regardless.
-func (s *Service) Stop(ctx context.Context) (string, error) {
+func (s *Service) Stop(ctx context.Context, comment string) (string, error) {
 	sendCtx, cancel := context.WithTimeout(ctx, status.ProviderTimeout)
 	defer cancel()
 	output, err := s.SSM.SendCommand(sendCtx, &ssm.SendCommandInput{
 		DocumentName:    aws.String(status.StopDocument),
 		DocumentVersion: aws.String("$LATEST"),
 		InstanceIds:     []string{s.InstanceID},
-		Comment:         aws.String("Stop requested through The Lobby"),
+		Comment:         aws.String(comment),
 		TimeoutSeconds:  aws.Int32(deliveryTimeoutSeconds),
 	}, func(o *ssm.Options) { o.RetryMaxAttempts = 1 })
 	if err != nil {
@@ -139,19 +141,31 @@ func (s *Service) Stop(ctx context.Context) (string, error) {
 		return "", errors.New("Systems Manager answered the stop with an unexpected record")
 	}
 	command := aws.ToString(output.Command.CommandId)
-	recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), RecordTimeout)
-	defer cancelRecord()
-	_, err = s.EC2.CreateTags(recordCtx, &ec2.CreateTagsInput{
-		Resources: []string{s.InstanceID},
-		Tags: []ec2types.Tag{
-			{Key: aws.String(status.StopCommandTag), Value: aws.String(command)},
-			{Key: aws.String(status.StopRequestedTag), Value: aws.String(s.now().UTC().Format(time.RFC3339))},
-		},
-	})
+	err = s.tagHost(context.WithoutCancel(ctx),
+		ec2types.Tag{Key: aws.String(status.StopCommandTag), Value: aws.String(command)},
+		ec2types.Tag{Key: aws.String(status.StopRequestedTag), Value: aws.String(s.now().UTC().Format(time.RFC3339))},
+	)
 	if err != nil {
 		return command, fmt.Errorf("%w: %w", ErrStopNotRecorded, err)
 	}
 	return command, nil
+}
+
+// RecordIdleSince writes the idle timer to the host's tags. The zero time
+// clears it with an empty value, because the role can't delete a tag.
+func (s *Service) RecordIdleSince(ctx context.Context, since time.Time) error {
+	var value string
+	if !since.IsZero() {
+		value = since.UTC().Format(time.RFC3339)
+	}
+	return s.tagHost(ctx, ec2types.Tag{Key: aws.String(status.IdleSinceTag), Value: aws.String(value)})
+}
+
+func (s *Service) tagHost(ctx context.Context, tags ...ec2types.Tag) error {
+	ctx, cancel := context.WithTimeout(ctx, RecordTimeout)
+	defer cancel()
+	_, err := s.EC2.CreateTags(ctx, &ec2.CreateTagsInput{Resources: []string{s.InstanceID}, Tags: tags})
+	return err
 }
 
 // hostState reads the host's state from EC2 within ctx, with a provider
