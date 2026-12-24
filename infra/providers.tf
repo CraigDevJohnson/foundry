@@ -16,6 +16,6 @@ provider "aws" {
   }
 
   ignore_tags {
-    keys = concat(local.stop_tag_keys, [local.users_tag])
+    keys = concat(local.controller_tag_keys, [local.users_tag])
   }
 }

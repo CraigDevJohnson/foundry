@@ -49,9 +49,14 @@ locals {
   stop_document_name = "foundry-stop"
   stop_document_arn  = "arn:aws:ssm:${local.region}:${local.workloads_account_id}:document/${local.stop_document_name}"
 
-  # The controller records the latest stop on the host under these tags
-  # (internal/status). The provider ignores them, so a plan never removes them.
-  stop_tag_keys = ["foundry:stop-command", "foundry:stop-requested"]
+  # The controller keeps the latest stop and the idle timer on the host under
+  # these tags (internal/status). The provider ignores them, so a plan never
+  # removes them.
+  controller_tag_keys = ["foundry:stop-command", "foundry:stop-requested", "foundry:idle-since"]
+
+  # The dev and prod controllers act on the same host, so only one runs the
+  # idle check (ADR 0009).
+  idle_stop_environment = "prod"
 }
 
 # infra/bootstrap makes the controllers' roles. An apply of this root from
@@ -65,9 +70,10 @@ removed {
   }
 }
 
-# Sent by the controller when The Lobby stops the host (ADR 0006). It has no
-# parameters, so SendCommand callers can't change what runs. A failure
-# anywhere leaves the host running, and the foundry-stop-failed rule alerts.
+# Sent by the controller when The Lobby or the idle check stops the host (ADR
+# 0006, ADR 0009). It has no parameters, so SendCommand callers can't change
+# what runs. A failure anywhere leaves the host running, and the
+# foundry-stop-failed rule alerts.
 resource "aws_ssm_document" "stop" {
   name            = local.stop_document_name
   document_type   = "Command"
@@ -150,8 +156,8 @@ data "aws_iam_policy_document" "controller" {
   }
 
   # The stop's command ID and time go on the host's own tags, so the status
-  # can follow it with GetCommandInvocation. Only those two tags, and only on
-  # the host.
+  # can follow it with GetCommandInvocation, and so does the idle timer. Only
+  # those three tags, and only on the host.
   statement {
     sid       = "RecordStopOnHost"
     actions   = ["ec2:CreateTags"]
@@ -160,7 +166,7 @@ data "aws_iam_policy_document" "controller" {
     condition {
       test     = "ForAllValues:StringEquals"
       variable = "aws:TagKeys"
-      values   = local.stop_tag_keys
+      values   = local.controller_tag_keys
     }
 
     condition {
@@ -211,9 +217,9 @@ resource "aws_lambda_function" "controller" {
   architectures    = ["arm64"]
 
   memory_size = 256
-  # Every route answers within 6 seconds, and a sent stop's record within 2
-  # more; the site gives up at 7, so a longer run would only cost money. A stop
-  # never waits for the host.
+  # Every route answers and every idle check ends within 6 seconds, and a sent
+  # stop's record within 2 more; the site gives up at 7, so a longer run would
+  # only cost money. A stop never waits for the host.
   timeout = 10
 
   environment {
@@ -312,6 +318,56 @@ resource "aws_cloudwatch_metric_alarm" "controller_change_failed" {
   ok_actions      = [local.alerts_topic_arn]
 }
 
+# The idle check (ADR 0009): every five minutes, the prod controller looks once
+# at the host and stops it after 60 minutes with nobody connected. The input is
+# exactly what cmd/lambda takes for the check, and nothing sent to the Function
+# URL can be that event. To pause the idle stop, disable this rule
+# (docs/operations.md).
+resource "aws_cloudwatch_event_rule" "idle_stop" {
+  name                = "foundry-idle-stop"
+  description         = "Check whether anyone uses Foundry, and stop its host after an hour with nobody connected. See docs/operations.md."
+  schedule_expression = "rate(5 minutes)"
+}
+
+resource "aws_cloudwatch_event_target" "idle_stop" {
+  rule      = aws_cloudwatch_event_rule.idle_stop.name
+  target_id = "controller"
+  # Built from the name, so the plan and its test show which controller it is.
+  arn   = "arn:aws:lambda:${local.region}:${local.workloads_account_id}:function:${aws_lambda_function.controller[local.idle_stop_environment].function_name}"
+  input = jsonencode({ foundry = "idle-check" })
+}
+
+# Only this rule, so no other rule, in this account or another, can invoke the
+# controller.
+resource "aws_lambda_permission" "idle_stop" {
+  statement_id  = "AllowIdleStopSchedule"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.controller[local.idle_stop_environment].function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.idle_stop.arn
+}
+
+# A check that can't tell whether anyone is connected, or can't save its timer,
+# never leads to a stop, so two in a row mean that a forgotten host would keep
+# running.
+resource "aws_cloudwatch_metric_alarm" "idle_check_failed" {
+  alarm_name          = "foundry-idle-check-failed"
+  alarm_description   = "Two idle checks in a row could not tell whether anyone uses the Foundry host, or could not save its idle timer, so it will not stop by itself. See docs/operations.md."
+  namespace           = "Foundry"
+  metric_name         = "IdleCheckFailed"
+  dimensions          = { FunctionName = aws_lambda_function.controller[local.idle_stop_environment].function_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 2
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+
+  actions_enabled = true
+  alarm_actions   = [local.alerts_topic_arn]
+  ok_actions      = [local.alerts_topic_arn]
+}
+
 # A stop that fails, times out or is cancelled leaves the host running (ADR
 # 0006), so Systems Manager's status event for it notifies the workloads
 # us-west-2 alerts topic, whose policy lets EventBridge publish (aws-setup).
@@ -319,7 +375,7 @@ resource "aws_cloudwatch_metric_alarm" "controller_change_failed" {
 # "Canceled", and AWS doesn't say which the event carries, so both match.
 resource "aws_cloudwatch_event_rule" "stop_failed" {
   name        = "foundry-stop-failed"
-  description = "A Foundry stop from The Lobby failed - the host is still running. See docs/operations.md."
+  description = "A Foundry stop from The Lobby or the idle check failed - the host is still running. See docs/operations.md."
   event_pattern = jsonencode({
     source        = ["aws.ssm"]
     "detail-type" = ["EC2 Command Status-change Notification"]
