@@ -134,11 +134,16 @@ class UserSamplerTests(unittest.TestCase):
                 state.write_bytes(content)
                 self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0', now=1700000010)
                 self.invoke(None, now=1700000010)
-        state.unlink()
+        state.unlink(missing_ok=True)
         state.mkdir()
         self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0', now=1700000010)
         # This sample's own time needs no file.
         self.invoke(OK + b'\r\n' + BUSY, '1700000010:2:1700000010', now=1700000010)
+
+    def test_a_time_from_a_clock_set_back_never_counts(self):
+        self.invoke(OK + b'\r\n' + BUSY, '1700003000:2:1700003000', now=1700003000)
+        self.invoke(OK + b'\r\n' + EMPTY, '1700000010:0', now=1700000010)
+        self.invoke(OK + b'\r\n' + EMPTY, '1700003010:0', now=1700003010)
 
     def test_no_runtime_directory_still_publishes(self):
         for value in (None, str(self.runtime / 'missing')):

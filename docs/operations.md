@@ -240,12 +240,14 @@ aws events enable-rule --profile workloads-admin --name foundry-idle-stop
 
 Turn it on again when the work is done. A Deploy apply turns it on too, because
 OpenTofu keeps the rule enabled. A pause leaves a running timer as it is, and
-Foundry Admin still shows its time meanwhile. If people played during the
-pause, the hour counts from when the last of them left.
+Foundry Admin still shows its time meanwhile. If somebody connected to the
+world during the pause, the hour counts from when the last of them left.
 
-If no world was open during the pause, the host had nobody to count, and the
-first check after it can stop the host at once. To give the host a fresh hour
-then, end the timer before turning the rule on again. This changes AWS too:
+If nobody connected during the pause, or the host rebooted after they left, the
+timer still counts from before the pause, and the first check after it can stop
+the host at once. An open world with nobody in it does not count as a visit. To
+give the host a fresh hour then, end the timer before turning the rule on
+again. This changes AWS too:
 
 ```sh
 aws ec2 create-tags --profile workloads-admin --resources i-05dfb9abbc1caac32 \
@@ -422,7 +424,8 @@ audit records may see these numbers. No names or game identifiers are sent.
 
 Once the sampler has seen somebody connected, it adds the last time it did, in
 Unix seconds: `<Unix seconds>:<count>:<last busy>`, or `unknown:<last busy>`.
-The [idle stop](#idle-stop) counts its hour from that time. The sampler keeps
+The [idle stop](#idle-stop) counts its hour from that time when it is later
+than the timer. The sampler keeps
 it in `/run/foundry-users`, so a reboot forgets it. If that file is missing or
 damaged, the tag has no last time and the count works as before.
 

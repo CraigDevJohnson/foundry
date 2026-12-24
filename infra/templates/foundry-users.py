@@ -116,12 +116,15 @@ def remember(busy):
 
 
 def remembered(timestamp):
-    # A time after this sample is from a clock that has since been set back.
     try:
-        with open(os.environ['RUNTIME_DIRECTORY'] + '/last-busy', encoding='ascii') as state:
+        path = os.environ['RUNTIME_DIRECTORY'] + '/last-busy'
+        with open(path, encoding='ascii') as state:
             text = state.read(20)
         if re.fullmatch('[1-9][0-9]{0,18}', text) and int(text) <= timestamp:
             return int(text)
+        # A time after this sample is from a clock that has since been set
+        # back. Left in place, it would count as a visit once the clock passed it.
+        os.unlink(path)
     except Exception:
         pass
     return None
