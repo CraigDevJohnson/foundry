@@ -632,11 +632,13 @@ run "host_publishes_only_the_advisory_count" {
       alltrue([for line in [
         "ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/foundry-users $instance_id",
         "DynamicUser=yes",
+        "RuntimeDirectory=foundry-users",
+        "RuntimeDirectoryPreserve=yes",
         "OnUnitActiveSec=10s",
         "systemctl enable --now foundry-users.timer",
       ] : strcontains(file("templates/foundry-proxy-setup.sh"), "\n${line}\n")])
     )
-    error_message = "First boot and Proxy must install the same sampler before enabling its unprivileged timer."
+    error_message = "First boot and Proxy must install the same sampler, with a runtime directory kept between runs, before enabling its unprivileged timer."
   }
 }
 

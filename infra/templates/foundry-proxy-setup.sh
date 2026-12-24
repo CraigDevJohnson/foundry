@@ -191,6 +191,8 @@ install_users_unit() (
 
 instance_id=$(cloud-init query v1.instance_id)
 [[ $instance_id =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]] || exit 1
+# The runtime directory holds the last time a sample saw somebody connected.
+# systemd removes it after each run unless told to keep it; a reboot clears it.
 install_users_unit foundry-users.service <<SERVICE
 [Unit]
 Description=Report the Foundry connected-user count
@@ -199,6 +201,8 @@ After=network-online.target time-sync.target
 [Service]
 Type=oneshot
 DynamicUser=yes
+RuntimeDirectory=foundry-users
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/foundry-users $instance_id
 TimeoutStartSec=9s
 StandardOutput=null
