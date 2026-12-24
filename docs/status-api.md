@@ -104,7 +104,8 @@ and discard any previous value. A caller must never use the count to decide
 whether to stop: a Member's stop needs the Member's confirmation.
 
 `idle_stop_at` is when the [idle check](#the-idle-check) will stop the host if
-nobody joins, 60 minutes after the host went idle:
+nobody joins. It is 60 minutes after the host went idle, or after somebody was
+last connected if that is later:
 
 ```json
 {
@@ -150,6 +151,8 @@ The controller uses the tag from its existing EC2 read. It omits readings
 from before this launch, in the future or more than 30 seconds old when
 the observation finishes. It also omits missing or invalid readings. The
 count never changes `state` or adds a request to the six-second observation.
+The same tag can hold the last time the sampler saw somebody connected. Only
+the idle timer uses that time, and no answer or log line gives it.
 
 ## `POST /server/start`
 
@@ -259,6 +262,14 @@ The timer is the host's `foundry:idle-since` tag, in RFC 3339 UTC. An empty
 value means no timer. A time from before EC2's `LaunchTime` doesn't count. When
 the stop recorded on the host is from this start and later than the timer, the
 60 minutes count from that stop.
+
+The 60 minutes also count from the last time the host saw somebody connected,
+when that is later than both. So a visit between two checks, or play while the
+rule was off, starts the hour again. The time comes from the host's
+[`foundry:users` tag](operations.md#connected-users) and counts however old the
+count beside it is. The controller ignores a time that is malformed, from
+before EC2's `LaunchTime` or later than the observation, and still reads the
+count. The check never writes this time to the timer.
 
 `send_stop` first writes the timer again with the time of this check, and sends
 nothing if that write fails. A stop that fails in any way, even one that was

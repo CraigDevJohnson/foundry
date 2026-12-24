@@ -6,6 +6,10 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- A visit between two idle checks, or play while the rule was off, now starts
+  the [idle stop's](docs/operations.md#idle-stop) hour again. The host reports
+  the last time it saw somebody connected. Run the Deploy first, then Host
+  control **proxy** with nobody playing (refs #101).
 - The host's [connected-user count](docs/operations.md#connected-users) reaches
   AWS. The sampler's AWS CLI stopped before any call because its unit's user
   has no home directory, so the count was never published and
