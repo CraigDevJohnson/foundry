@@ -45,7 +45,7 @@ locals {
     "arn:aws:lambda:${local.region}:${local.account}:function:foundry-*-controller",
     "arn:aws:lambda:${local.region}:${local.account}:function:foundry-*-controller:*",
   ]
-  # The Lobby's site roles, the only principals a controller may be opened to.
+  # The Lobby's site roles, the only roles a controller may be opened to.
   site_role_arns = [
     "arn:aws:iam::${local.account}:role/site-dev-server",
     "arn:aws:iam::${local.account}:role/site-prod-server",
@@ -590,9 +590,8 @@ data "aws_iam_policy_document" "deployer" {
     }
   }
 
-  # The idle check's schedule. IAM can't make a grant name the rule: Lambda has
-  # no condition key for that, so controller.tf sets it and its plan test
-  # checks it.
+  # The idle check's schedule. Lambda has no condition key that makes a grant
+  # name the rule, so controller.tf names it and the plan test there checks it.
   statement {
     sid       = "InvokeGrantToEventBridge"
     actions   = ["lambda:AddPermission"]

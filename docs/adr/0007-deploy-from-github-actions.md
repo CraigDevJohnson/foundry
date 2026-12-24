@@ -97,11 +97,14 @@ What it may do is set by rules that hold whatever a commit to `main` says:
   another host's interface, though never another address, and launching a
   host could use another workload's unattached interface, taking its
   address and security groups.
-- **The rest.** Only `foundry-*` functions, log groups, alarms and documents
-  and the `foundry-stop-failed` rule. A Function URL may only be `AWS_IAM`,
-  an invoke grant may name only The Lobby's `site-dev-server` and
-  `site-prod-server`, and alarms and the rule may notify only the `alerts`
-  topic.
+- **The rest.** Only `foundry-*` functions, log groups, alarms, documents and
+  EventBridge rules. A Function URL may only be `AWS_IAM`, and alarms may
+  notify only the `alerts` topic. An invoke grant may name only The Lobby's
+  `site-dev-server` and `site-prod-server`, and on the prod controller also
+  EventBridge, for the idle check ([ADR 0009](0009-stop-a-forgotten-host-after-an-idle-hour.md)).
+  Lambda has [no condition key](https://docs.aws.amazon.com/service-authorization/latest/reference/list_lambda.html)
+  that makes such a grant name one rule, so the plan test checks that. A rule's
+  targets may be only the `alerts` topic and the prod controller.
 - It never reads a parameter or secret, sends a command or opens a session.
 
 The role and the boundary live in their own root, `infra/bootstrap`, which

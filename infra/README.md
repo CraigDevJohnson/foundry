@@ -10,13 +10,13 @@ restores and the license) is in [docs/operations.md](../docs/operations.md).
 | File | Holds |
 |---|---|
 | `backend.tf` | State in `foundry-tofu-state-793680745829` (workloads, us-west-2), key `foundry/terraform.tfstate`, native S3 lockfile, profile `var.aws_profile` |
-| `providers.tf` | The workloads provider (`var.aws_profile`, 793680745829), tagging `project=foundry` and ignoring the controller's stop tags (`foundry:stop-command`, `foundry:stop-requested`) and the host's `foundry:users` tag |
+| `providers.tf` | The workloads provider (`var.aws_profile`, 793680745829), tagging `project=foundry` and ignoring the controller's tags (`foundry:stop-command`, `foundry:stop-requested`, `foundry:idle-since`) and the host's `foundry:users` tag |
 | `state.tf` | The state bucket, imported after it is created by CLI, with `prevent_destroy` and a TLS-only bucket policy |
 | `network.tf` | Default VPC, its default subnet in AZ ID `usw2-az2` (us-west-2a in workloads), and the `foundry` security group: 80/tcp and 443/tcp from `0.0.0.0/0` (nginx, [ADR 0008](../docs/adr/0008-serve-foundry-on-443-through-nginx-on-the-host.md)), all IPv4 egress, no SSH and no 30000 |
 | `host.tf` | The workloads host: `foundry-host` role (SSM default instance policy, `ssm:GetParameter*` on `parameter/foundry` and `parameter/foundry/*` only, `ec2:CreateTags` for [its own user count](../docs/operations.md#connected-users), no KMS, exclusive lists for both managed and inline policies) and instance profile, the t4g.small instance (IMDSv2, no key pair, encrypted 10 GiB gp3 root), the 20 GiB `foundry-data` volume with `prevent_destroy`, the Elastic IP with `prevent_destroy`, and [alarms](../docs/operations.md#alerts) for failed status checks (D18) and a long-running host |
 | `backups.tf` | To preserve a recovery point from before the last session through long breaks, the policy uses `foundry-dlm` to keep 7 daily snapshots (10:00 UTC), 4 weekly (Sunday at 11:00 UTC) and 6 monthly (first of the month at 12:00 UTC) per volume tagged `project=foundry`. The [`foundry-snapshots-missing` alarm](../docs/operations.md#alerts) counts completions across all schedules. |
 | `ci.tf` | Sets the inline policy of `foundry-host-control-ci`. The role can inspect and back up this host, start and stop it, and send four parameterless SSM commands to it. These are `foundry-shutdown`, `foundry-proxy-setup`, [`foundry-diagnose`](../docs/operations.md#diagnose-the-host) and [`foundry-patch`](../docs/operations.md#patch-amazon-linux). A `removed` block hands the role to `bootstrap/` without deleting it |
-| `controller.tf` | The controller The Lobby's Foundry Tool calls ([ADR 0005](../docs/adr/0005-the-lobby-calls-the-controller-through-a-function-url.md), [ADR 0006](../docs/adr/0006-the-lobby-starts-and-stops-the-host.md)), once per site environment: the `foundry-<env>-controller` Lambda (Go, provided.al2023, arm64) with its log group (30 days), the inline policy of its role, which `bootstrap/` makes inside `foundry-workload-boundary` (own log streams; `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation` and `ssm:GetCommandInvocation`; `ec2:StartInstances` on the host; `ssm:SendCommand` of `foundry-stop` to the host; `ec2:CreateTags` on the host for the two stop tags only; exclusive lists for both managed and inline policies), an `AWS_IAM` Function URL granted only to `site-<env>-server`, and [alarms](../docs/operations.md#alerts) for Lambda errors and failed start or stop operations. Shared by both: the parameterless `foundry-stop` document (`templates/foundry-stop.sh.tftpl`: it runs `templates/foundry-shutdown.sh` from a file of its own, then `templates/foundry-power-off.sh` only if the shutdown exits 0) and the `foundry-stop-failed` EventBridge rule, which sends a failed, timed-out or cancelled stop to the same topic. A `removed` block forgets the controllers' roles without deleting them, for `bootstrap/` to adopt, if an earlier apply of this root made them |
+| `controller.tf` | The controller The Lobby's Foundry Tool calls ([ADR 0005](../docs/adr/0005-the-lobby-calls-the-controller-through-a-function-url.md), [ADR 0006](../docs/adr/0006-the-lobby-starts-and-stops-the-host.md)), once per site environment: the `foundry-<env>-controller` Lambda (Go, provided.al2023, arm64) with its log group (30 days), the inline policy of its role, which `bootstrap/` makes inside `foundry-workload-boundary` (own log streams; `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation` and `ssm:GetCommandInvocation`; `ec2:StartInstances` on the host; `ssm:SendCommand` of `foundry-stop` to the host; `ec2:CreateTags` on the host for the two stop tags and the idle timer only; exclusive lists for both managed and inline policies), an `AWS_IAM` Function URL granted only to `site-<env>-server`, and [alarms](../docs/operations.md#alerts) for Lambda errors and failed start or stop operations. Shared by both: the parameterless `foundry-stop` document (`templates/foundry-stop.sh.tftpl`: it runs `templates/foundry-shutdown.sh` from a file of its own, then `templates/foundry-power-off.sh` only if the shutdown exits 0) and the `foundry-stop-failed` EventBridge rule, which sends a failed, timed-out or cancelled stop to the same topic. The prod function also runs the [idle check](../docs/operations.md#idle-stop): the `foundry-idle-stop` rule, its target, its invoke permission and the `foundry-idle-check-failed` alarm. A `removed` block forgets the controllers' roles without deleting them, for `bootstrap/` to adopt, if an earlier apply of this root made them |
 | `templates/` | The shutdown script, the read-only report (`foundry_diagnose.py`) and first-boot user data (no secrets, never formats a disk). The gzip-compressed first-boot script installs the reverse proxy, its options helper, the certbot deploy hook, and the user sampler (`foundry-users.py`). The `foundry-proxy-setup` document carries the same files to a built host |
 | `outputs.tf` | Instance, Elastic IP, root volume, data volume, Availability Zone and security group IDs for the runbook, and the controller's URLs and function ARNs per site environment for the-lobby |
 | `variables.tf` | `ami_id` (AL2023 arm64; the instance ignores later changes). Change it only by committing a new default, never with `-var`, so every plan sees the same value. `controller_package_path`, the controller's zip, relative to `infra/` (default `../dist/bootstrap.zip`, which `task build` writes). `aws_profile`, the named profile for the backend and provider (default `workloads-admin`) |
@@ -177,18 +177,22 @@ if the infra root made them.
 
 `controller.tf` adds `foundry-dev-controller` and `foundry-prod-controller`,
 which answer The Lobby's Foundry Tool (the HTTP contract is in
-[status-api.md](../docs/status-api.md)). Each is granted only to its site's
-role, `site-dev-server` or `site-prod-server`. Both roles must already exist:
+[status-api.md](../docs/status-api.md)). Each Function URL is granted only to
+its site's role, `site-dev-server` or `site-prod-server`. EventBridge may also
+invoke the prod function, for the [idle check](../docs/operations.md#idle-stop).
+Both roles must already exist:
 Lambda refuses a grant to a role it can't find.
 
 1. The Deploy workflow builds the zip with `task build`, which writes
    `dist/bootstrap.zip`. The same source gives the same zip, so a later plan
    after an unchanged build shows no change to the functions.
-2. Run a Deploy plan. A first controller deployment adds 23 controller
+2. Run a Deploy plan. A first controller deployment adds 27 controller
    resources. Each environment gets a log group, the role's inline policy,
    two exclusive lists, the function, its Function URL, two grants to the
    site role and two alarms. Both share the `foundry-stop` document and the
-   `foundry-stop-failed` rule and its target. The first plan forgets
+   `foundry-stop-failed` rule and its target. The prod function adds the
+   `foundry-idle-stop` rule, its target, its invoke permission and an alarm.
+   The first plan forgets
    `foundry-host-control-ci` (1 to forget) and removes the
    `host_control_role_arn` output, which `bootstrap/` now has. If an earlier
    apply of this root made the controller, the counts differ: the plan

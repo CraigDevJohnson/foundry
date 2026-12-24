@@ -113,14 +113,13 @@ func startedElsewhere(state string) bool {
 }
 
 // Stop sends the stop document to the host, records it on the host's tags
-// for the status to follow, and returns the command's ID. The comment says who
-// asked, in Systems Manager's own record. The document takes no parameters, so
-// nothing here can change what runs. It is sent once:
-// SendCommand has no idempotency token, so a retry after an answer that was
-// lost could send a second stop. The record gets RecordTimeout of its own,
-// even when ctx has run out or been cancelled. When only the record fails,
-// the ID comes back with ErrStopNotRecorded: the stop is under way
-// regardless.
+// for the status to follow, and returns the command's ID. The comment says in
+// Systems Manager's own record who asked. The document takes no parameters, so
+// nothing here can change what runs. It is sent once: SendCommand has no
+// idempotency token, so a retry after an answer that was lost could send a
+// second stop. The record gets RecordTimeout of its own, even when ctx has run
+// out or been cancelled. When only the record fails, the ID comes back with
+// ErrStopNotRecorded: the stop is under way regardless.
 func (s *Service) Stop(ctx context.Context, comment string) (string, error) {
 	sendCtx, cancel := context.WithTimeout(ctx, status.ProviderTimeout)
 	defer cancel()

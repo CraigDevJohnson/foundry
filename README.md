@@ -14,6 +14,8 @@ offers **Start Foundry** and **Stop Foundry**. See
 [who can use each page](CONTEXT.md#operator).
 The [admin status API](docs/status-api.md#get-adminserver) can report a
 recent connection count. Always confirm nobody is playing before stopping.
+A host that somebody forgot [stops by itself](docs/operations.md#idle-stop)
+after an hour with nobody connected.
 
 This repository owns the Foundry backend, operations, and reproducible host
 and service setup. The design interview on 2026-09-08 established the
@@ -43,10 +45,13 @@ operating policy and backend architecture. The ADRs below record later changes.
   is in the next daily snapshot, up to about 24 hours later. Loss of progress
   since the last snapshot is acceptable if storage fails; recover with the
   documented restore.
-- Use manual session controls initially; automatic idle shutdown and a fixed
-  start/stop schedule are outside the agreed first-release scope.
+- Use manual session controls. The one automatic stop is the
+  [idle stop](docs/operations.md#idle-stop), after 60 minutes with nobody
+  connected, which Craig added on 2026-12-24
+  ([ADR 0009](docs/adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)).
+  A fixed start/stop schedule is outside the agreed first-release scope.
 - Require confirmation that nobody will be interrupted before End session.
-  Automatic player detection is not required.
+  The connection count does not replace it.
 - If End session cannot shut Foundry down cleanly, keep the host running and
   report the failure.
 - Use [Data Lifecycle Manager](infra/README.md) in us-west-2 to keep 7 daily,
@@ -119,6 +124,8 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
 - [Serve Foundry on 443 through nginx on the host](docs/adr/0008-serve-foundry-on-443-through-nginx-on-the-host.md)
   records why the public address has no port: nginx on the host, not
   Cloudflare's proxy or a load balancer, and what it changed.
+- [Stop a forgotten host after an idle hour](docs/adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)
+  records the one automatic stop and what counts as nobody using the host.
 - [Backend architecture](docs/adr/0003-serverless-management-backend.md) records
   the Go Lambda controller direction; its notes mark the parts later replaced
   (recovery storage, invocation, and The Lobby's start and stop).
@@ -145,7 +152,9 @@ the service, timer override and scripts that OpenTofu renders for EC2 and
 Systems Manager. See [Check a change offline](docs/host-contract.md#check-a-change-offline).
 
 The controller is a Go HTTP server that reports the host's status to The
-Lobby, and starts and stops the host for it. On Lambda it serves the site
+Lobby, and starts and stops the host for it. A schedule has it stop an idle
+host too ([ADR 0009](docs/adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)).
+On Lambda it serves the site
 through an `AWS_IAM` Function URL, one function per Lobby site environment
 ([ADR 0005](docs/adr/0005-the-lobby-calls-the-controller-through-a-function-url.md),
 [ADR 0006](docs/adr/0006-the-lobby-starts-and-stops-the-host.md),

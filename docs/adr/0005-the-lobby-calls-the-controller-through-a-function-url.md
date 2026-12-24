@@ -53,6 +53,8 @@ and §13).
 ## Consequences
 
 - Each function's resource policy grants only its environment's site role.
+  Since 2026-12-24 the prod one also lets one EventBridge rule invoke it, for
+  the idle check ([ADR 0009](0009-stop-a-forgotten-host-after-an-idle-hour.md)).
   A principal in the same account whose own policy allows
   `lambda:InvokeFunctionUrl`, such as the admin profile, can call it too, as
   the deploy check in [infra/README.md](../../infra/README.md) does. An

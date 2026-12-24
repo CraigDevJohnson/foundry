@@ -73,7 +73,8 @@ AWS_PROFILE=workloads-admin task host:snapshot    # snapshot both volumes of the
 ```
 
 Check that nobody is playing or preparing before you stop the host. A stop
-disconnects everyone.
+disconnects everyone. A host that nobody stops [stops by itself](#idle-stop)
+after an hour with nobody connected.
 
 `host:stop` runs the parameterless `foundry-shutdown` document through SSM Run
 Command. The [shutdown script](../infra/templates/foundry-shutdown.sh) runs
@@ -166,16 +167,18 @@ and check the public log for personal information.
 ## Alerts
 
 The workloads `alerts` topic in us-west-2 sends the notifications below.
-The alarms also report recovery. None stops the host.
+The alarms also report recovery. None stops the host; the
+[idle stop](#idle-stop) does that.
 
 | Notification | What to check first |
 | --- | --- |
 | `foundry-snapshots-missing` | Check the [snapshot policy](#host) and the latest completed snapshots for **both** volume IDs. Look for a policy error or a missing `project=foundry` tag. |
-| `foundry-host-running-long` | Check the current host state and ask the GM whether anyone is playing or preparing. Only [stop the host](#start-and-stop) once nobody needs it. |
+| `foundry-host-running-long` | Check the current host state and ask the GM whether anyone is playing or preparing. Only [stop the host](#start-and-stop) once nobody needs it. If nobody is connected, find out why the [idle stop](#idle-stop) didn't stop it. |
+| `foundry-idle-check-failed` | Two checks in a row failed, so a forgotten host won't stop. Read the `idle_check` lines in the prod [controller log](#the-lobbys-controller) and see [Idle stop](#idle-stop). |
 | `foundry-dev-controller-change-failed` or `foundry-prod-controller-change-failed` | Check the matching [controller log](#the-lobbys-controller) for the `start` or `stop` outcome. For `sent_not_recorded`, check the command ID before retrying. The stop was sent even though its tags were not saved. |
 | `foundry-status-check-failed` | Check the instance and system status checks in EC2. |
 | `foundry-<env>-controller-failing` | Check the function log for a crash, timeout or configuration error. |
-| `foundry-stop-failed` | Check the [Systems Manager command output](#the-lobbys-controller). This EventBridge rule reports a stop that failed after the controller sent it. |
+| `foundry-stop-failed` | Check the [Systems Manager command output](#the-lobbys-controller). This EventBridge rule reports a stop that failed after the controller sent it, for a Member or for the [idle stop](#idle-stop). |
 
 The snapshot alarm counts [DLM completions](https://docs.aws.amazon.com/ebs/latest/userguide/monitor-dlm-cw-metrics.html)
 across all three schedules for the last complete UTC day. Fewer than two
@@ -196,10 +199,70 @@ five minutes. A quiet period is normal. The two controllers each have their
 own alarm even though they manage the same host.
 
 At [CloudWatch list prices](https://aws.amazon.com/cloudwatch/pricing/) in
-Oregon, the four new standard alarm metrics cost about $0.40 per month
-before credits or free allowances. Failed changes also incur log ingestion
-and custom metric charges. CloudWatch prorates each custom metric at
+Oregon, five of these standard alarm metrics cost about $0.50 per month
+before credits or free allowances. Failed changes and failed idle checks also
+incur log ingestion and custom metric charges. CloudWatch prorates each custom metric at
 $0.30 per month for the hours it receives data.
+
+## Idle stop
+
+Every five minutes the EventBridge rule `foundry-idle-stop` has the prod
+controller look at the host once. After 60 minutes with nobody connected, the
+controller sends the same clean stop a Member would. [ADR 0009](adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)
+has the reasons, and the [status API](status-api.md#the-idle-check) every rule.
+
+- **Counts as idle:** zero connected users, no world open, Foundry on its
+  setup or license screen, or Foundry down while nginx answers.
+- **Starts the hour again:** somebody who is connected at a check, a check that
+  can't tell, or a new start of the host.
+- **After a failed stop** the host stays on, and the next stop comes 60 minutes
+  after the failed one.
+
+Foundry Admin shows the time. To see the timer itself:
+
+```sh
+aws ec2 describe-tags --profile workloads-readonly \
+  --filters Name=resource-id,Values=i-05dfb9abbc1caac32 Name=key,Values=foundry:idle-since \
+  --query 'Tags[0].Value' --output text
+```
+
+**Pause it** before work that keeps Foundry down or its world closed for close
+to an hour or more while the host runs, such as a restore, a Foundry upgrade
+or looking into a failed OS patch. This changes AWS, so an agent asks Craig
+first:
+
+```sh
+aws events disable-rule --profile workloads-admin --name foundry-idle-stop
+aws events enable-rule --profile workloads-admin --name foundry-idle-stop
+```
+
+Turn it on again when the work is done. A Deploy apply turns it on too, because
+OpenTofu keeps the rule enabled. A pause leaves a running timer as it is.
+Foundry Admin still shows its time meanwhile, and the first check after the
+pause can stop an idle host at once.
+
+**If `foundry-idle-check-failed` fires**, read the `reason` fields of the
+`idle_check` lines. A world that is open with no fresh count means the sampler
+on the host doesn't work ([Connected users](#connected-users)). An
+`access_denied` reason or a failed tag write points at the controller's role or
+the permissions boundary. Until it is fixed, stop the host yourself after play.
+
+To roll it out:
+
+1. Check that the count works on the host ([Connected users](#connected-users),
+   step 3). Without it, every check with a world open fails.
+2. Have Craig apply [`infra/bootstrap`](../infra/README.md#the-deploy-role) by
+   hand. The plan changes the `foundry-workload-boundary` policy and the deploy
+   role's inline policy, and nothing else.
+3. Run Deploy. The plan adds the rule, its target, the invoke permission and
+   the alarm, and changes both controllers and their inline policies. It also
+   updates the text of the `foundry-stop-failed` rule.
+4. Test it once with nobody playing. Start the host, open the world, and leave
+   with nobody connected. Foundry Admin shows a time within about five minutes,
+   and the host is `stopped` within about 75. Then repeat it with the world
+   closed, on Foundry's setup screen: no recorded observation says what `/join`
+   answers there. If the log says `unreadable`, the host won't stop on that
+   screen, and the alarm fires.
 
 ## DNS
 
@@ -329,8 +392,9 @@ command above to compare the expiry dates before and after renewal.
 ## Connected users
 
 Check with the group before stopping Foundry, even when the count is zero.
-A GM can be preparing to play while logged out. The count is advisory and
-never triggers a stop.
+A GM can be preparing to play while logged out. The count is only advice for
+that stop. The [idle stop](#idle-stop) is the one thing that acts on it, after
+60 minutes without anybody connected.
 
 Every ten seconds, `foundry-users.timer` runs an unprivileged
 [sampler](../infra/templates/foundry-users.py). It reads
@@ -781,7 +845,8 @@ aws ssm get-command-invocation --command-id <id> --instance-id i-05dfb9abbc1caac
 ```
 
 Each start and stop is a `start` or `stop` line in the function's log, with
-who asked: the Member the site named, or the caller's own role session.
+who asked: the Member the site named, the caller's own role session, or
+`idle-stop` for the [idle stop](#idle-stop).
 
 The `foundry-<env>-controller-failing` alarm emails through the workloads
 `alerts` topic when the function crashed, timed out, or could not start, for

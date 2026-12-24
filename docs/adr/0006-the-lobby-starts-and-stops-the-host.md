@@ -16,6 +16,11 @@ provides `POST /server/start` and `POST /server/stop`
 > The [admin count](../status-api.md#get-adminserver) added in #78 can tell
 > the operator how many users are connected. It cannot identify them or
 > replace the confirmation below.
+>
+> **Idle stop added on 2026-12-24.** The controller also stops a host after 60
+> minutes with nobody connected ([ADR 0009](0009-stop-a-forgotten-host-after-an-idle-hour.md)).
+> That stop has no Member to confirm it. A Member's stop still needs the
+> confirmation below. The controller now writes a third tag, the idle timer.
 
 A start is one EC2 `StartInstances` on the host. A stop sends the host a new
 Systems Manager command document, `foundry-stop`

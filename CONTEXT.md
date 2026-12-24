@@ -12,7 +12,7 @@ _Avoid_: Foundry VTT (when referring to management tools)
 **Controller**:
 The management plane's backend: the Lambda function The Lobby's site calls for
 the host's status, and to start the host or send it the stop. One runs for
-each Lobby site environment.
+each Lobby site environment. The prod one also runs the idle check.
 
 **Deploy run**:
 A run of the Deploy workflow, which Craig starts and approves. A plan run
@@ -68,6 +68,16 @@ or preparation. If the shutdown fails, the host keeps running. It takes no
 backup of its own: the next scheduled recovery point holds the finished
 session.
 _Avoid_: Power off (when Foundry has not been shut down first)
+
+**Idle stop**:
+The End session the controller runs by itself after 60 minutes with nobody
+connected, or with no world open (ADR 0009). It needs no confirmation.
+_Avoid_: Auto-shutdown, timeout
+
+**Idle check**:
+The controller's scheduled look at the host, every five minutes, that decides
+whether an idle stop is due.
+_Avoid_: Health check
 
 **Session backup**:
 A recovery copy captured during End session. None is taken: Craig dropped the

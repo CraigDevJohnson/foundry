@@ -6,6 +6,12 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- The host [stops by itself](docs/operations.md#idle-stop) after 60 minutes
+  with nobody connected, or with no world open.
+  [Admin status](docs/status-api.md#get-adminserver) says when, and an alarm
+  reports a check that can't tell. Craig applies `infra/bootstrap` before the
+  Deploy (refs the-lobby#265).
+
 - The controller logs the served certificate's expiry during status checks
   and warns when [renewal is due](docs/operations.md#certificate-renewal) (refs #65).
 

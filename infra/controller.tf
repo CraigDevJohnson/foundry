@@ -3,7 +3,8 @@
 # Function URL: it reads the host's state, starts the host, and sends it the
 # foundry-stop document, which shuts Foundry down and powers the host off. One
 # function per Lobby site environment, and only that environment's site role
-# may call it (the-lobby ADR 0006).
+# may call its URL (the-lobby ADR 0006). The prod function also runs the
+# scheduled idle check (ADR 0009).
 
 locals {
   # The Lobby's site environments. The site's permissions boundary lets
@@ -249,8 +250,8 @@ resource "aws_lambda_function_url" "controller" {
   authorization_type = "AWS_IAM"
 }
 
-# The environment's site role is the only principal this function grants a
-# call to. The second statement is the lambda:InvokeFunction grant AWS also
+# The environment's site role is the only principal granted a call through this
+# function's URL. The second statement is the lambda:InvokeFunction grant AWS also
 # requires for a Function URL, limited to calls that come through the URL. AWS
 # lets a principal in the same account call the URL on its own identity policy
 # too, so the account's workload roles carrying no lambda:InvokeFunctionUrl
