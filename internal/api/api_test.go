@@ -645,7 +645,8 @@ func TestLambdaServerUsers(t *testing.T) {
 		{"player", "/server", fresh + count, "responding", Ready, ""},
 		{"unresponsive", "/admin/server", fresh + count, "unreachable", Unresponsive, ""},
 		{"stale", "/admin/server", stale + count, "responding", Ready, ""},
-		{"invalid", "/admin/server", fresh + count + ":private-world", "responding", Ready, ""},
+		{"invalid", "/admin/server", fresh + "private-world", "responding", Ready, ""},
+		{"invalid last-busy time", "/admin/server", fresh + count + ":private-world", "responding", Ready, count},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			observer := service(
