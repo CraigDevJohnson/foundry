@@ -70,7 +70,7 @@ Preconditions:
 - Times on the host have whole seconds. A host started again in the same second as the stop was sent still counts that stop. Move the stop into the past with `--requested-ago` before the next start, as the recipe does.
 - The stand-in host keeps its tags when its state changes, as EC2 does. Only `control-foundry world reset` clears them.
 - The confirmation is one JSON object of at most 1 KiB whose `nobody_playing` is `true`. Anything after the object, or a `false`, is refused.
-- `world tag` writes one of the two stop tags by hand, as somebody with the console could. It stands for a record the controller did not write.
+- `world tag` writes a stop tag by hand, as somebody with the console could. It stands for a record the controller did not write.
 - `SendCommand=0` and `StopInstances=0` are true before anything was asked. They prove a refusal only beside the request's own `--expect-status` and the `stop` log line with its outcome, which nothing but that request writes. Keep all three.
 - The controller never calls `StopInstances`: EC2 stops the host when the host powers itself off. The stand-in would refuse the call and list it.
 - The stand-in refuses `SendCommand` with `InvalidInstanceId` when its agent is not online. That is the answer the controller turns into `agent_offline`. Whether Systems Manager gives it for every agent that lost its connection is not covered.

@@ -16,23 +16,23 @@ The recipes here cover Foundry's controller. Read this index before driving, the
 
 - Start every recipe with `control-foundry world reset`. It returns the stand-in host to the baseline and starts the count that `expect --calls`, `--log` and `--never-logged` read from.
 - Treat every command as literal. Keep the quotes as written.
-- `control-foundry request` is the local port, the way an operator's curl reaches the controller. `control-foundry invoke` is Lambda, the way The Lobby's site reaches it. They are separate entry points.
-- A `request` or an `invoke` exits 0 whatever the answer, unless it carries `--expect-...` options. Every one in a recipe carries them. They check that one exchange: the answer, the AWS calls the controller made for it and the log lines it wrote for it. The command exits 1 when one does not hold.
+- `control-foundry request` is the local port, the way an operator's curl reaches the controller. `control-foundry invoke` is Lambda, the way The Lobby's site reaches it. They are separate entry points. `control-foundry idle-check` is the third: the event that the `foundry-idle-stop` rule sends.
+- A `request`, an `invoke` or an `idle-check` exits 0 whatever the answer, unless it carries `--expect-...` options. Every one in a recipe carries them. They check that one exchange: the answer, the AWS calls the controller made for it and the log lines it wrote for it. The command exits 1 when one does not hold.
 - An expectation that is empty or has an empty part, names no AWS operation or check the helper knows, or is given twice where only one can hold, is refused with exit status 2: it would check nothing.
 - `control-foundry world ...` sets what EC2 and Systems Manager report. Each recipe says which real event a world change stands for.
 - `control-foundry doctor` and the read behind an `expect` are the helper's own reads. They set off no world change that waits for a call (`--after`), and `expect --calls`, `--log` and `--never-logged` leave them out.
 - Run curl and controller configuration checks through `control-foundry cli '...'` in single quotes so the helper's shell expands `$VF_URL` and `$VF_CONTROLLER`.
-- Time rules are reached with `--launched-ago` and `--requested-ago`. Never wait for one.
+- Time rules are reached with `--launched-ago`, `--requested-ago` and `world idle-since`. Never wait for one.
 
 ## Proof and skip reporting
 
 - Run the check under **Check before** first and require exit 1. Do the action. Run the check under **Check after** and require exit 0.
-- In every other bullet the `request` or `invoke` is checked by its own `--expect-...` options: that step shows the answer was given. Where an `expect` follows, it reads back what was left behind. It asks for a sign only the step before it leaves, such as the `stop` log line with its outcome, so it exits 1 before that step. To show that, run it once before the step with `before` added to its label. A bullet says so when its `expect` is also true beforehand.
+- In every other bullet the `request`, `invoke` or `idle-check` is checked by its own `--expect-...` options: that step shows the answer was given. Where an `expect` follows, it reads back what was left behind. It asks for a sign only the step before it leaves, such as the `stop` log line with its outcome, so it exits 1 before that step. To show that, run it once before the step with `before` added to its label. A bullet says so when its `expect` is also true beforehand.
 - An absence alone proves nothing: `SendCommand=0` and `--never-logged` are true when nothing was asked. Keep them beside the request's `--expect-status`, never instead of it.
 - Capture the user action and the resulting state, not only the last answer.
 - Controller proof is the action's step (the request, the answer, the controller's log lines and the AWS calls it made) and the `expect` step (the status read back, and what the stand-in holds).
 - For a command, keep the `cli` step with the command, stdout, stderr and exit status.
-- Put the sub-feature ID in `--label` on every `request`, `invoke`, `expect` and `cli`, such as `--label "stop-sent after"`. The label names the step's file and its row in `summary.md`.
+- Put the sub-feature ID in `--label` on every `request`, `invoke`, `idle-check`, `expect` and `cli`, such as `--label "stop-sent after"`. The label names the step's file and its row in `summary.md`.
 - Finish with `control-foundry evidence`, then `control-foundry cleanup`, and check that `.verify/<run id>/summary.md` is still there.
 - Report an unreachable path with the command you tried and the precondition that was missing.
 - Do not report an entry point as verified through the other one.
@@ -54,6 +54,7 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Host status](./host-status.md) covers `GET /server` on both entry points: every state, the checks, the join page probe, a missing host and the other routes.
 - [Start session](./start-session.md) covers `POST /server/start` on both entry points: the start, nothing to start, the refusals, a start that someone else made first, and who asked.
 - [End session](./end-session.md) covers `POST /server/stop` on both entry points: the confirmation, the stop command and its record, how the status follows it, the refusals, a missing host, and who asked.
+- [Idle stop](./idle-stop.md) covers the scheduled idle check: the timer, the stop it sends after 60 minutes, what ends the timer, a look that can't tell, and `idle_stop_at` in `GET /admin/server`.
 - [The controller on your computer](./local-listener.md) covers the local port's own guards: loopback only, the Host check, cross-origin requests, and settings that stop it before it serves.
 
 ## Not mapped yet

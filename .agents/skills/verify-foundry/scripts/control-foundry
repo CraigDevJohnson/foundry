@@ -12,14 +12,15 @@ GitHub or the real host.
   control-foundry world ...              set what the stand-in host looks like
   control-foundry request METHOD PATH    ask the controller on its local port
   control-foundry invoke METHOD PATH     ask the controller on Lambda
+  control-foundry idle-check             run the scheduled idle check on Lambda
   control-foundry expect ...             check the end state; exits 1 if it is not there
   control-foundry cli 'COMMAND'          run a shell command and record it
   control-foundry evidence               write the run's summary and copy its logs
   control-foundry cleanup                stop the run and remove its scratch folder
   control-foundry runs                   list this checkout's runs
 
-request and invoke show what they saw and exit 0 whatever it is, unless
-they are given --expect... options: then they exit 1 when one does not hold. Every
+request, invoke and idle-check show what they saw and exit 0 whatever it is,
+unless they are given --expect... options: then they exit 1 when one does not hold. Every
 drive step is written to .verify/<run id>/ in this checkout, which cleanup
 never removes. Python standard library only, 3.9 or newer.
 """
@@ -78,6 +79,9 @@ AWS_OPERATIONS = ('DescribeInstances', 'StartInstances', 'CreateTags', 'Describe
 AWS_REFUSED = ('StopInstances', 'RebootInstances', 'TerminateInstances', 'RunInstances', 'DeleteTags',
                'ModifyInstanceAttribute', 'ListCommands', 'ListCommandInvocations', 'CancelCommand')
 CHECK_NAMES = ('host', 'agent', 'foundry', 'stop')
+IDLE_SINCE_TAG = 'foundry:idle-since'
+# What the foundry-idle-stop rule sends the function (infra/controller.tf).
+IDLE_CHECK_EVENT = {'foundry': 'idle-check'}
 # What a command run through cli keeps of the caller's environment. Nothing
 # else is passed on, so no token or key in it reaches a command or the evidence.
 CLI_KEEPS = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TERM', 'TZ', 'LANG')
@@ -854,6 +858,8 @@ def command_world(arguments):
                   'document': arguments.document, 'command_id': arguments.command_id, 'instance': arguments.instance}
     elif action == 'tag':
         change = {'op': 'tag', 'key': arguments.key, 'value': arguments.value}
+    elif action == 'idle-since':
+        change = {'op': 'idle-since', 'ago': arguments.ago}
     else:
         change = {'op': 'fault', 'operation': arguments.operation, 'code': arguments.code, 'http': arguments.http}
     world = run.control('POST', '/world', change)['world']
@@ -863,7 +869,7 @@ def command_world(arguments):
     return 0
 
 
-# request and invoke
+# request, invoke and idle-check
 
 
 def request_headers(arguments):
@@ -943,15 +949,20 @@ def function_url_event(method, path, headers, body, caller, member):
 
 
 def ask_lambda(run, method, path, headers, body, caller, member):
-    event = function_url_event(method, path, headers, body, caller, member)
+    answer = invoke_function(run, function_url_event(method, path, headers, body, caller, member))
+    try:
+        response = json.loads(answer)
+        return int(response['statusCode']), sorted((response.get('headers') or {}).items()), response.get('body', '')
+    except (ValueError, KeyError, TypeError):
+        raise Failure('The function answered something a Function URL could not return: ' + answer)
+
+
+def invoke_function(run, event):
+    """Hand the function one event: the text it answered."""
     answer = run.control('POST', '/invoke', {'event': event}, timeout=40)['result']
     if answer['kind'] != 'response':
         raise Failure('The function failed instead of answering: ' + answer['body'])
-    try:
-        response = json.loads(answer['body'])
-        return int(response['statusCode']), sorted((response.get('headers') or {}).items()), response.get('body', '')
-    except (ValueError, KeyError, TypeError):
-        raise Failure('The function answered something a Function URL could not return: ' + answer['body'])
+    return answer['body']
 
 
 def answer_of(text):
@@ -999,8 +1010,7 @@ def call_has(call, wanted):
 
 def exchange_results(arguments, status, answered, text, window, took):
     """Each --expect-... of a request or an invoke as (what, passed, saw). They
-    check this one exchange: the answer, the AWS calls the controller made for
-    it and the log lines it wrote for it."""
+    check this one exchange: the answer, and what the controller did for it."""
     results = []
     answer = answer_of(text)
     if arguments.expect_status is not None:
@@ -1028,25 +1038,32 @@ def exchange_results(arguments, status, answered, text, window, took):
         seen = [found for key, found in answered if key.lower() == name.lower()]
         results.append(('the answer carries %s: %s' % (name, value), value in seen,
                         ', '.join(seen) or 'no such header'))
+    return results + effect_results(arguments, window)
+
+
+def effect_results(arguments, window):
+    """Each --expect-... about what the controller did in this one step: the AWS
+    calls it made and the log lines it wrote."""
+    results = []
     if arguments.expect_calls is not None:
         calls = window.aws_calls()
         if not arguments.expect_calls:
-            results.append(('the controller made no AWS call for this request', not calls,
+            results.append(('the controller made no AWS call in this step', not calls,
                             ', '.join(call['operation'] for call in calls) or 'none'))
         for operation, count in sorted(arguments.expect_calls.items()):
             saw = sum(1 for call in calls if call['operation'] == operation)
-            results.append(('%s calls for this request: %d' % (operation, count), saw == count, saw))
+            results.append(('%s calls in this step: %d' % (operation, count), saw == count, saw))
     for operation, wanted in arguments.expect_call or []:
         made = [call for call in window.aws_calls() if call['operation'] == operation]
-        results.append(('a %s call for this request has %s' % (operation, ','.join('%s=%s' % item
-                                                                                  for item in wanted.items())),
+        results.append(('a %s call in this step has %s' % (operation, ','.join('%s=%s' % item
+                                                                               for item in wanted.items())),
                         any(call_has(call, wanted) for call in made),
                         '%d such calls: %s' % (len(made), '; '.join(json.dumps(call['params'], sort_keys=True)
                                                                     for call in made) or 'none')))
     entries = window.entries()
     for condition in arguments.expect_log or []:
         matches = log_matches(entries, condition)
-        results.append(('a %s log line for this request has %s' % log_wanted(condition), bool(matches),
+        results.append(('a %s log line in this step has %s' % log_wanted(condition), bool(matches),
                         '%d such lines' % len(matches)))
     refused = window.refused()
     if refused:
@@ -1094,6 +1111,17 @@ def command_invoke(arguments):
     verdict, checked = verdict_lines(exchange_results(arguments, status, answered, text, window, took))
     run.step('invoke', arguments.label, '%s %s on Lambda as %s -> %d'
              % (arguments.method, arguments.path, arguments.caller, status), checked + lines, verdict)
+    return 1 if verdict == 'FAIL' else 0
+
+
+def command_idle_check(arguments):
+    run = Run.select(arguments)
+    window = Window(run)
+    answer = invoke_function(run, IDLE_CHECK_EVENT)
+    # The function logs the check before it answers, and writes no request line to wait for.
+    lines = ['event: ' + json.dumps(IDLE_CHECK_EVENT), 'the function answered: ' + answer] + window.lines(settle=None)
+    verdict, checked = verdict_lines(effect_results(arguments, window))
+    run.step('idle-check', arguments.label, 'the scheduled idle check on Lambda', checked + lines, verdict)
     return 1 if verdict == 'FAIL' else 0
 
 
@@ -1172,10 +1200,11 @@ def command_expect(arguments):
             saw = sum(1 for call in calls if call['operation'] == operation)
             result('%s calls since the last world reset: %d' % (operation, count), saw == count, saw)
     held = {'host': world['host'], 'agent': world['agent'], 'join-page': world['join_page'],
-            'stop-command': world['stop_command']['status'] if world['stop_command'] else 'none'}
+            'stop-command': world['stop_command']['status'] if world['stop_command'] else 'none',
+            'idle-since': 'set' if world['tags'].get(IDLE_SINCE_TAG) else 'none'}
     for key, value in sorted((arguments.world or {}).items()):
         if key not in held:
-            raise Failure('--world takes host, agent, join-page and stop-command, not %r' % key)
+            raise Failure('--world takes %s, not %r' % (', '.join(held), key))
         result('the stand-in holds %s %s' % (key, value), held[key] == value, held[key])
     for tag in arguments.tagged or []:
         result('the stand-in host carries the tag %s' % tag, tag in world['tags'],
@@ -1475,9 +1504,14 @@ def parser():
                               help='the command Systems Manager says the record is about (default the one it is)')
     stop_command.add_argument('--instance', type=some, action=Once, metavar='ID',
                               help='the instance Systems Manager says it ran on (default the stand-in host)')
-    tag = actions.add_parser('tag', parents=[labelled], help='set a stop or connected-user tag on the stand-in host')
-    tag.add_argument('key', choices=['foundry:stop-command', 'foundry:stop-requested', 'foundry:users'])
+    tag = actions.add_parser('tag', parents=[labelled],
+                             help='set a stop, idle or connected-user tag on the stand-in host')
+    tag.add_argument('key', choices=['foundry:stop-command', 'foundry:stop-requested', IDLE_SINCE_TAG,
+                                     'foundry:users'])
     tag.add_argument('value', type=some)
+    idle = actions.add_parser('idle-since', parents=[labelled],
+                              help='move the idle timer to this long ago, to stand in for time passing')
+    idle.add_argument('ago', type=seconds, metavar='DURATION', help='such as 20m or 61m')
     fault = actions.add_parser('fault', parents=[labelled], help='make one AWS operation fail until set to ok')
     fault.add_argument('operation', choices=['DescribeInstances', 'StartInstances', 'CreateTags',
                                              'DescribeInstanceInformation', 'SendCommand', 'GetCommandInvocation'])
@@ -1486,10 +1520,20 @@ def parser():
     fault.add_argument('--http', type=int, default=400, help='the HTTP status of the error (default 400)')
     world.set_defaults(handler=command_world)
 
+    effects = argparse.ArgumentParser(add_help=False)
+    did = effects.add_argument_group('checks of what the controller did in this one step')
+    did.add_argument('--expect-calls', type=call_counts, action=Once, metavar='SendCommand=1,CreateTags=0',
+                     help='how often the controller called AWS operations, or none: no AWS call at all')
+    did.add_argument('--expect-call', action='append', type=call_condition,
+                     metavar='SendCommand:DocumentName=foundry-stop,TimeoutSeconds=60',
+                     help='an AWS call the controller made, with these parameters; repeat it')
+    did.add_argument('--expect-log', action='append', type=log_condition, metavar='stop:outcome=sent',
+                     help='a log line the controller wrote, with this msg and these fields; repeat it')
+
     for name, handler, text in (('request', command_request, 'ask the controller on its local port, as curl does'),
                                 ('invoke', command_invoke, 'ask the controller on Lambda, as the Function URL does')):
         sub = commands.add_parser(
-            name, parents=[labelled], help=text,
+            name, parents=[labelled, effects], help=text,
             description=text + '. Without an --expect-... option it shows the answer and exits 0 whatever it is. '
                                'With any, it exits 1 unless every one holds.')
         sub.add_argument('method', help='GET, HEAD, POST, ...')
@@ -1503,7 +1547,7 @@ def parser():
                              help='who AWS says signed the request: site (default), other-site, operator, '
                                   'unsigned, or a full session ARN')
             sub.add_argument('--member', help='the Member the site names in X-Lobby-Member')
-        checks = sub.add_argument_group('checks of this one exchange')
+        checks = sub.add_argument_group('checks of the answer')
         checks.add_argument('--expect-status', type=int, action=Once, metavar='STATUS',
                             help='the HTTP status of the answer')
         checks.add_argument('--expect-code', type=some, action=Once, metavar='CODE',
@@ -1519,16 +1563,14 @@ def parser():
                             help='text the answer\'s body must not hold, such as started_at; repeat it')
         checks.add_argument('--expect-header', action='append', type=header_pair, metavar='"Name: value"',
                             help='a header the answer must carry with this value; repeat it')
-        checks.add_argument('--expect-calls', type=call_counts, action=Once, metavar='SendCommand=1,CreateTags=0',
-                            help='how often the controller called AWS operations for this request, '
-                                 'or none: no AWS call at all')
-        checks.add_argument('--expect-call', action='append', type=call_condition,
-                            metavar='SendCommand:DocumentName=foundry-stop,TimeoutSeconds=60',
-                            help='an AWS call the controller made for this request, with these parameters; repeat it')
-        checks.add_argument('--expect-log', action='append', type=log_condition, metavar='stop:outcome=sent',
-                            help='a log line the controller wrote for this request, with this msg and '
-                                 'these fields; repeat it')
         sub.set_defaults(handler=handler)
+
+    idle_check = commands.add_parser(
+        'idle-check', parents=[labelled, effects], help='run the scheduled idle check on Lambda, as EventBridge does',
+        description='Hand the controller on Lambda the event the foundry-idle-stop rule sends every five minutes. '
+                    'Without an --expect-... option it shows what the check did and exits 0 whatever it is. '
+                    'With any, it exits 1 unless every one holds.')
+    idle_check.set_defaults(handler=command_idle_check)
 
     expect = commands.add_parser('expect', parents=[labelled],
                                  help='check the end state; exit 1 when any part of it is not there')
@@ -1543,7 +1585,8 @@ def parser():
                         help='how often the controllers called AWS operations since the last world reset, or '
                              'none: no AWS call at all. The reads doctor and expect make themselves do not count')
     expect.add_argument('--world', type=pairs, action=Once, metavar='host=pending,stop-command=InProgress',
-                        help='what the stand-in holds: host, agent, join-page, stop-command (a status or none)')
+                        help='what the stand-in holds: host, agent, join-page, stop-command (a status or none), '
+                             'idle-since (set or none)')
     expect.add_argument('--tagged', type=parts, action=Once, metavar='foundry:stop-command,foundry:stop-requested',
                         help='tags the stand-in host must carry')
     expect.add_argument('--log', action='append', type=log_condition, metavar='stop:outcome=sent,caller=local',

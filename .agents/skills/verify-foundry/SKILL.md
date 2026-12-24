@@ -1,11 +1,11 @@
 ---
 name: verify-foundry
-description: "Prove changes to Foundry's controller on the local port and a stand-in Lambda runtime. Exercise status, start and stop against local stand-ins for EC2, Systems Manager and the join page. Use after changing cmd/lambda or internal/, or to verify the controller offline. Keep evidence in .verify/. No AWS credentials needed."
+description: "Prove changes to Foundry's controller on the local port and a stand-in Lambda runtime. Exercise status, start, stop and the scheduled idle check against local stand-ins for EC2, Systems Manager and the join page. Use after changing cmd/lambda or internal/, or to verify the controller offline. Keep evidence in .verify/. No AWS credentials needed."
 ---
 
 # Verify Foundry
 
-Build the controller from this checkout and drive it through both entry points. A local port serves the same routes as `task run`. A stand-in Lambda runtime takes Function URL events like the ones The Lobby sends. See the [status API](../../../docs/status-api.md) for the contract.
+Build the controller from this checkout and drive it through its entry points. A local port serves the same routes as `task run`. A stand-in Lambda runtime takes Function URL events like the ones The Lobby sends, and the event that runs the idle check. See the [status API](../../../docs/status-api.md) for the contract.
 
 Nothing here uses AWS credentials or reaches AWS, GitHub, The Lobby or the real host. `task run` does, with your own credentials. Do not use `task run` to verify, and never send a request to `http://127.0.0.1:8083`, where it listens.
 
@@ -61,12 +61,13 @@ Doctor only reads, and its reads leave the run as it was. They change nothing on
 
 ## Drive
 
-Two entry points reach the controller. Where a feature offers both, a proof drives both.
+Three entry points reach the controller. Where a feature offers the first two, a proof drives both.
 
 | Entry point | Who uses it for real | Command |
 | --- | --- | --- |
 | Local port | An operator with curl, after `task run` | `control-foundry request METHOD PATH` |
 | Lambda | The Lobby's site, through the Function URL | `control-foundry invoke METHOD PATH` |
+| Schedule | EventBridge, every five minutes | `control-foundry idle-check` |
 
 ```sh
 control-foundry request GET /server
@@ -95,7 +96,9 @@ control-foundry request POST /server/stop --json '{"nobody_playing": true}' --la
 - `--expect-call OPERATION:KEY=VALUE,...`: an AWS call it made for this one request, with these parameters, such as `'SendCommand:DocumentName=foundry-stop,TimeoutSeconds=60'`. EC2's parameters have the names of its Query API (`ResourceId.1`, `Tag.1.Key`). A count alone does not show what was asked for.
 - `--expect-log MSG:KEY=VALUE,...`: a log line the controller wrote for this one request.
 
-With any of them, the step gets a verdict and the command exits 1 unless every one holds. Every `request` and `invoke` in the recipes carries them. An expectation that would check nothing is refused with exit status 2: an empty one or an empty part of one, such as an unset variable leaves, an AWS operation or a check that does not exist, or a second value where one can hold.
+`idle-check` has no answer to check. It takes the last three: `--expect-calls`, `--expect-call` and `--expect-log`.
+
+With any of them, the step gets a verdict and the command exits 1 unless every one holds. Every `request`, `invoke` and `idle-check` in the recipes carries them. An expectation that would check nothing is refused with exit status 2: an empty one or an empty part of one, such as an unset variable leaves, an AWS operation or a check that does not exist, or a second value where one can hold.
 
 The stand-in host is everything the controller can see. Set it with `control-foundry world`:
 
@@ -106,6 +109,7 @@ control-foundry world host running --launched-ago 15m
 control-foundry world agent offline
 control-foundry world join-page down
 control-foundry world stop-command Success
+control-foundry world idle-since 61m
 control-foundry world fault DescribeInstances UnauthorizedOperation --http 403
 control-foundry world host pending --after DescribeInstances
 ```
@@ -114,7 +118,8 @@ control-foundry world host pending --after DescribeInstances
 - `world agent`: the Systems Manager agent: `online`, `offline` or `absent` (no record).
 - `world join-page`: how Foundry's join page answers: `up` (200), `down` (connection reset), `bad-gateway` (502), `license` (302 to `/license`), `oversize` (more than 64 KiB), `slow` (no answer within the probe's 3 seconds) or `untrusted` (a certificate the controller does not trust).
 - `world stop-command`: what Systems Manager reports for the stop the controller sent since the last `world reset`: a status such as `Pending`, `InProgress`, `Success`, `Failed`, `TimedOut` or `Cancelled`, `Unheard-of` for one the controller does not know, or `forget` for a record it no longer keeps. `--requested-ago` moves the stop into the past. `--document NAME`, `--command-id ID` and `--instance ID` make it the record of another document, another command or another instance. Before a stop was sent it answers `no stop has been sent since the last world reset`.
-- `world tag KEY VALUE` sets a stop tag or the host’s count tag in the stand-in. Use `foundry:stop-command not-a-command-id` for a bad stop or `foundry:users "$(date +%s):0"` for a fresh zero.
+- `world idle-since`: moves the idle timer to this long ago, such as `61m`.
+- `world tag KEY VALUE` sets a stop tag, the idle timer or the host’s count tag in the stand-in. Use `foundry:stop-command not-a-command-id` for a bad stop or `foundry:users "$(date +%s):0"` for a fresh zero.
 - `world fault OPERATION CODE`: one AWS operation fails with that error code until you set it to `ok`. `hang` gives no answer in time.
 
 The stand-in changes by itself only where AWS would at once: `StartInstances` on a stopped host makes it `pending`, `SendCommand` records an `InProgress` stop, `CreateTags` writes the tags. What takes time on AWS is yours to do: `world host running` is EC2 finishing the boot, `world stop-command Success` is the shutdown finishing, `world host stopping` then `world host stopped` is the host powering off. Rules about time are reached by saying how long ago something happened, never by waiting.
@@ -129,10 +134,10 @@ control-foundry expect --label "stop-sent after" --state stopping --checks stop=
 
 - `--state`, `--checks`, `--status`, `--code`: what `GET /server` answers now. `--via lambda` reads through Lambda instead of the local port.
 - `--calls`: how often the controllers called an AWS operation since the last `world reset`, or `none` for no AWS call at all.
-- `--world`, `--tagged`: what the stand-in EC2 and Systems Manager hold now.
+- `--world`, `--tagged`: what the stand-in EC2 and Systems Manager hold now. `--world idle-since=set` and `idle-since=none` say whether the idle timer runs.
 - `--log MSG:KEY=VALUE,...`: a controller log line since the last `world reset`. `--never-logged TEXT`: text that must not be in the logs since then.
 
-`--calls`, `--log` and `--never-logged` count what your `request` and `invoke` commands caused. They leave out the reads control-foundry makes for itself: doctor's, and the `GET /server` behind `--state`, `--checks`, `--status` and `--code`. So a check can't pass on its own read.
+`--calls`, `--log` and `--never-logged` count what your `request`, `invoke` and `idle-check` commands caused. They leave out the reads control-foundry makes for itself: doctor's, and the `GET /server` behind `--state`, `--checks`, `--status` and `--code`. So a check can't pass on its own read.
 
 To check a command such as curl, reset the stand-in host and use `cli` from the repository root.
 
@@ -151,7 +156,7 @@ The recipes are in `features/`. Read [features/README.md](features/README.md) fi
 
 Evidence goes to `.verify/<run id>/` at the repository root. Git ignores that folder. Never commit it.
 
-Every `launch`, `doctor`, `world` change, `request`, `invoke`, `expect` and `cli` writes a numbered file under `.verify/<run id>/steps/` as it happens, and prints the same text. A `request` or `invoke` step holds the request, the answer, the controller's log lines for it, every AWS call the controller made and every request it sent to the join page. Put the sub-feature's ID in `--label`: it names the step's file and its row in the summary. When the driving is done:
+Every `launch`, `doctor`, `world` change, `request`, `invoke`, `idle-check`, `expect` and `cli` writes a numbered file under `.verify/<run id>/steps/` as it happens, and prints the same text. A `request` or `invoke` step holds the request, the answer, the controller's log lines for it, every AWS call the controller made and every request it sent to the join page. Put the sub-feature's ID in `--label`: it names the step's file and its row in the summary. When the driving is done:
 
 ```sh
 control-foundry evidence
@@ -161,7 +166,7 @@ That writes `.verify/<run id>/summary.md`, one row for each step with its verdic
 
 A proof meets these standards:
 
-- **Drive the real path.** `request` or `invoke` against the running controller, or the real command through `cli`. A unit test, a call to a Go function or a file made by hand is not a proof.
+- **Drive the real path.** `request`, `invoke` or `idle-check` against the running controller, or the real command through `cli`. A unit test, a call to a Go function or a file made by hand is not a proof.
 - **Show the check failing first.** Run the feature's `expect` or `cli` check before the user action and see it exit 1. Then act. Then see it exit 0. Label the two steps, for example `--label "stop-sent before"` and `--label "stop-sent after"`. A check that passes before the action proves nothing.
 - **Give a refusal a sign of its own.** `SendCommand=0`, `StartInstances=0` and `--never-logged` are also true when nothing was asked. A refusal is proven by the request's own `--expect-status` and by something only that request leaves, such as the `stop` log line with its outcome. An absence counts only beside those.
 - **Capture the action and what it changed.** The action's step shows the answer and the AWS calls, checked by its `--expect-...` options. The `expect` step shows the status read back and what the stand-in holds afterwards (`--world`, `--tagged`, `--calls`): the answer alone is not enough.
@@ -201,7 +206,8 @@ A run proves the controller's own behavior. These parts come from the stand-ins 
 - A record of another document, command or instance, a status the controller does not know, and a tag that is no command ID or no time are made with `world stop-command` and `world tag`. How one could come about on AWS is not modelled.
 - Some answers that the controller guards against can't be made here: EC2's answer with no instance, two, another one, one with no state or with a state the controller does not know, or with more pages; and Systems Manager's agent record for another instance, two of them, one with more pages or one in a state the controller does not know. `internal/status/status_test.go` covers them.
 - There is no Function URL in front of the controller on Lambda, so no `AWS_IAM` check and no signature: the caller is whatever `--caller` says, and an unsigned request is not refused.
-- Time passes only when you say so (`--launched-ago`, `--requested-ago`).
+- Nothing runs the idle check on a schedule: it runs when you say `idle-check`. The controller on Lambda is named `foundry-dev-controller` here, while the real rule invokes the prod one.
+- Time passes only when you say so (`--launched-ago`, `--requested-ago`, `world idle-since`).
 
 ## Not covered
 
@@ -213,7 +219,7 @@ override and control scripts, follow the [offline host checks](../../../docs/hos
 
 These need a live system. Say so; do not claim them from a run.
 
-- AWS itself: the roles' permissions, the `AWS_IAM` Function URL, the site's signing, the Lambda timeout, the log group and the alarms.
+- AWS itself: the roles' permissions, the `AWS_IAM` Function URL, the site's signing, the `foundry-idle-stop` rule, the Lambda timeout, the log group and the alarms.
 - Running `foundry-stop` or `foundry-shutdown` through Systems Manager, stopping Foundry on the host, the reverse proxy, and certificate renewal.
 - `task run`, `task host:status`, `task host:start`, `task host:stop`, `task host:proxy`, the Host control workflow and `scripts/live-checks.py`: all of them reach AWS or the real host.
 - The Lobby's site, its `/foundry` page, sign-in and Member grants.
