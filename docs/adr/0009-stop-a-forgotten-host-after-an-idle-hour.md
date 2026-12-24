@@ -39,6 +39,9 @@ The timer is one tag on the host, `foundry:idle-since`. Like the recorded
 stop, it counts only if it is from the host's current start. When a stop was
 sent in this start after the timer began, the 60 minutes count from that stop,
 so a stop that failed is tried again an hour later and not every five minutes.
+The check also restarts the timer before it sends a stop, and sends none if
+that write fails, so the same holds for a stop that could not be sent or
+recorded.
 
 The stop is the one a Member sends: the same `foundry-stop` document, the same
 record on the host's tags, and the same `stop` log line, with the caller
@@ -75,6 +78,9 @@ host would then keep running.
 
 - The count is up to 30 seconds old, so somebody who joins in the last moment
   before the stop can be disconnected. They can start the host again.
+- The check looks once every five minutes. Somebody who connects and leaves
+  between two looks does not restart the timer, so the host can stop less than
+  an hour after they left. A person connected at a look is never stopped.
 - Somebody preparing without being connected, such as a GM who is logged out
   of the world, counts as nobody.
 - Foundry down for an hour on a running host counts as idle, after a crash or

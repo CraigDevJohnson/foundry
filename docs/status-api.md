@@ -124,8 +124,10 @@ nobody joins, 60 minutes after the host went idle:
 ```
 
 It is present only when EC2 reports the host `running`, the idle timer is from
-this start, no stop is under way and this answer's own count is not above
-zero. It is absent too when the recorded stop can't be read. The checks run
+this start, no stop is under way and this answer itself finds the host idle:
+its own count is fresh and zero, or no world is open. It is absent when the
+answer can't tell, as when a world is open with no fresh count or the recorded
+stop can't be read. The checks run
 every five minutes, so the time appears up to five minutes after the last user
 left, and the stop follows it by up to five minutes. A time in the past means
 the next check sends the stop if it still finds the host idle.
@@ -250,7 +252,7 @@ The check observes the host once, as a stop does, and does at most one thing:
 | `off` | EC2 reports the host in any state but `running` | `none` |
 | `stopping` | A stop is under way, as for `state` `stopping` | `none` |
 | `busy` | The count is fresh and above zero | `clear_timer`, if one runs |
-| `idle` | The count is fresh and zero, or the join page gave a complete answer with a status other than 200: no world is open, or Foundry is down behind nginx | `start_timer`, or `send_stop` once the timer is 60 minutes old |
+| `idle` | The count is fresh and zero, or the join page gave a complete answer within the size limit with a status other than 200: no world is open, or Foundry is down behind nginx | `start_timer`, or `send_stop` once the timer is 60 minutes old |
 | `unreadable` | Anything else: EC2 or the recorded stop can't be read, EC2 gave no start time, the join page doesn't answer, or a world is open with no fresh count | `clear_timer`, if one may run |
 
 The timer is the host's `foundry:idle-since` tag, in RFC 3339 UTC. An empty
@@ -258,8 +260,11 @@ value means no timer. A time from before EC2's `LaunchTime` doesn't count. When
 the stop recorded on the host is from this start and later than the timer, the
 60 minutes count from that stop.
 
-`send_stop` sends `foundry-stop` and records it exactly as `POST /server/stop`
-does, so the status shows `stopping` and then `stopped`. Its Systems Manager
+`send_stop` first writes the timer again with the time of this check, and sends
+nothing if that write fails. A stop that fails in any way, even one that was
+sent and never recorded, is therefore tried again only after another 60
+minutes. It then sends `foundry-stop` and records it exactly as
+`POST /server/stop` does, so the status shows `stopping` and then `stopped`. Its Systems Manager
 comment says the idle check sent it.
 
 ## Who asked

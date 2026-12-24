@@ -54,7 +54,7 @@ func classifyIdle(report status.Report) idleVerdict {
 // 200. Foundry serves that page only for an open world, and redirects it to its
 // setup or license screen otherwise; nginx answers 502 while Foundry is down.
 func noWorldOpen(page status.HTTPSObservation) bool {
-	return page.State == "unexpected_response" && page.HTTPStatus != 0 && page.HTTPStatus != http.StatusOK
+	return page.State == "unexpected_response" && page.Reason == "unexpected_status" && page.HTTPStatus != 0 && page.HTTPStatus != http.StatusOK
 }
 
 // idleTimer is the host's idle timer as one observation found it.
@@ -105,17 +105,16 @@ func nextIdleAction(verdict idleVerdict, timer idleTimer, now time.Time) idleAct
 }
 
 // idleStopAt is when the idle check will stop the host if nobody joins. There
-// is none while someone is connected, or a stop is or may be under way.
+// is one only while this observation itself finds the host idle.
 func idleStopAt(report status.Report) (time.Time, bool) {
 	timer := readIdleTimer(report)
 	if timer.since.IsZero() || !stopsKnown(report) {
 		return time.Time{}, false
 	}
-	switch classifyIdle(report) {
-	case verdictIdle, verdictUnreadable:
-		return timer.since.Add(idleStopAfter), true
+	if classifyIdle(report) != verdictIdle {
+		return time.Time{}, false
 	}
-	return time.Time{}, false
+	return timer.since.Add(idleStopAfter), true
 }
 
 // CheckIdle runs one scheduled idle check: it observes the host once and does
@@ -135,6 +134,12 @@ func (h *Handler) CheckIdle(ctx context.Context) {
 	case idleClearTimer:
 		err = h.Change.RecordIdleSince(ctx, time.Time{})
 	case idleSendStop:
+		// The timer restarts before the stop is sent, so a stop that fails in
+		// any way, even one sent but never recorded, is tried again only after
+		// another idleStopAfter. Without the restart no stop is sent.
+		if err = h.Change.RecordIdleSince(ctx, report.ObservedAt); err != nil {
+			break
+		}
 		command, stopErr := h.Change.Stop(ctx, "Stop sent by the idle check: nobody connected")
 		// Nobody reads a refusal here, so an offline agent is a failure too.
 		h.logStop(ctx, asker{caller: "idle-stop"}, report, command, stopErr)

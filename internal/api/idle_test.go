@@ -27,7 +27,15 @@ import (
 )
 
 func page(state string, code int) status.HTTPSObservation {
-	return status.HTTPSObservation{Observation: status.Observation{State: state}, HTTPStatus: code}
+	observation := status.Observation{State: state}
+	if state == "unexpected_response" {
+		observation.Reason = "unexpected_status"
+	}
+	return status.HTTPSObservation{Observation: observation, HTTPStatus: code}
+}
+
+func oversize(code int) status.HTTPSObservation {
+	return status.HTTPSObservation{Observation: status.Observation{State: "unexpected_response", Reason: "response_too_large"}, HTTPStatus: code}
 }
 
 var (
@@ -35,7 +43,7 @@ var (
 	setupScreen  = page("unexpected_response", 302)
 	foundryDown  = page("unexpected_response", 502)
 	noAnswer     = page("unreachable", 0)
-	oversizePage = page("unexpected_response", 200)
+	oversizePage = oversize(200)
 	cutOffPage   = page("unknown", 302)
 )
 
@@ -60,6 +68,7 @@ func TestIdleVerdicts(t *testing.T) {
 		{"count missing", "running", "none", nil, joinPage, verdictUnreadable},
 		{"page unreachable", "running", "none", nil, noAnswer, verdictUnreadable},
 		{"page too large", "running", "none", nil, oversizePage, verdictUnreadable},
+		{"redirect too large", "running", "none", nil, oversize(302), verdictUnreadable},
 		{"page cut off", "running", "none", nil, cutOffPage, verdictUnreadable},
 		{"page without a status", "running", "none", nil, page("unexpected_response", 0), verdictUnreadable},
 		{"stop unreadable", "running", "unknown", zero, joinPage, verdictUnreadable},
@@ -429,7 +438,6 @@ func TestIdleStopFailuresAreCounted(t *testing.T) {
 	}{
 		{"agent offline", "failed", &smithy.GenericAPIError{Code: "InvalidInstanceId"}, nil, 0},
 		{"refused", "failed", &smithy.GenericAPIError{Code: "AccessDeniedException"}, nil, 0},
-		{"not recorded", "sent_not_recorded", nil, errors.New("no tags"), 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newAWSHost(t)
@@ -443,6 +451,37 @@ func TestIdleStopFailuresAreCounted(t *testing.T) {
 				t.Errorf("change log %v", lines)
 			}
 		})
+	}
+}
+
+// A stop whose answer is lost may still have run, so no failed send is tried
+// again at the next check.
+func TestAStopThatCouldNotBeSentWaitsAnotherHour(t *testing.T) {
+	f := newAWSHost(t)
+	f.check(0)
+	f.checkFor(55 * time.Minute)
+	f.sendErr = &smithy.GenericAPIError{Code: "ThrottlingException"}
+	f.check(5 * time.Minute)
+	f.checkFor(55 * time.Minute)
+	if lines := f.lines("stop"); len(lines) != 1 {
+		t.Fatalf("%d stops tried within the hour, want 1", len(lines))
+	}
+	f.sendErr = nil
+	f.check(5 * time.Minute)
+	f.wantStops(1)
+}
+
+// The restarted timer is what keeps a failed stop from being sent again, so
+// without it no stop is sent.
+func TestNoStopIsSentWhenTheTimerCannotRestart(t *testing.T) {
+	f := newAWSHost(t)
+	f.check(0)
+	f.checkFor(55 * time.Minute)
+	f.tagErr = errors.New("no tags")
+	f.check(5 * time.Minute)
+	f.wantStops(0)
+	if f.failedChecks() != 1 {
+		t.Errorf("logs %s", &f.logs)
 	}
 }
 
@@ -468,13 +507,18 @@ func TestTheIdleCheckIsBounded(t *testing.T) {
 			}
 			return idle
 		}),
-		Change: change, Log: slog.New(slog.DiscardHandler),
+		Change: timerKeeper{change}, Log: slog.New(slog.DiscardHandler),
 	}
 	h.CheckIdle(t.Context())
 	if len(change.deadlines) != 1 || change.deadlines[0] > 6*time.Second {
 		t.Errorf("stop deadlines %v", change.deadlines)
 	}
 }
+
+// timerKeeper is a changer whose idle timer can be written.
+type timerKeeper struct{ *changer }
+
+func (timerKeeper) RecordIdleSince(context.Context, time.Time) error { return nil }
 
 // ask reads a status route as the site does and returns the answer's fields.
 func (f *awsHost) ask(path string) map[string]json.RawMessage {
@@ -499,7 +543,7 @@ func TestIdleStopAt(t *testing.T) {
 	}{
 		{"idle", func(*awsHost) {}, "2026-12-24T03:20:00Z"},
 		{"no world open", func(f *awsHost) { f.users, f.page = nil, setupScreen }, "2026-12-24T03:20:00Z"},
-		{"count missing since the check", func(f *awsHost) { f.users = nil }, "2026-12-24T03:20:00Z"},
+		{"count missing since the check", func(f *awsHost) { f.users = nil }, ""},
 		{"someone joined since the check", func(f *awsHost) { f.users = aws.Uint64(1) }, ""},
 		{"no timer", func(f *awsHost) { f.tags["foundry:idle-since"] = "" }, ""},
 		{"timer from an earlier launch", func(f *awsHost) { f.launched = f.clock.Add(-time.Second) }, ""},
@@ -537,8 +581,9 @@ func (f *awsHost) recordStop(state ssmtypes.CommandInvocationStatus) {
 func TestChangesNeverAnswerIdleStopAt(t *testing.T) {
 	f := newAWSHost(t)
 	f.check(0)
-	for path, body := range map[string]string{"/server/start": "", "/server/stop": confirmation} {
-		recorder := post(f.handler.Router(), path, body)
+	for _, change := range []struct{ path, body string }{{"/server/start", ""}, {"/server/stop", confirmation}} {
+		path := change.path
+		recorder := post(f.handler.Router(), path, change.body)
 		if recorder.Code >= 300 || strings.Contains(recorder.Body.String(), "idle_stop_at") {
 			t.Errorf("%s: %d %s", path, recorder.Code, recorder.Body)
 		}

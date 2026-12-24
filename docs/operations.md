@@ -239,7 +239,13 @@ aws events enable-rule --profile workloads-admin --name foundry-idle-stop
 Turn it on again when the work is done. A Deploy apply turns it on too, because
 OpenTofu keeps the rule enabled. A pause leaves a running timer as it is.
 Foundry Admin still shows its time meanwhile, and the first check after the
-pause can stop an idle host at once.
+pause can stop an idle host at once. To give the host a fresh hour, end the
+timer before turning the rule on again. This changes AWS too:
+
+```sh
+aws ec2 create-tags --profile workloads-admin --resources i-05dfb9abbc1caac32 \
+  --tags Key=foundry:idle-since,Value=
+```
 
 **If `foundry-idle-check-failed` fires**, read the `reason` fields of the
 `idle_check` lines. A world that is open with no fresh count means the sampler
