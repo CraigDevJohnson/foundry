@@ -44,6 +44,9 @@ SITE_ROLE = 'arn:aws:iam::' + ACCOUNT + ':role/site-dev-server'
 STOP_DOCUMENT = 'foundry-stop'
 STOP_COMMAND_TAG = 'foundry:stop-command'
 STOP_REQUESTED_TAG = 'foundry:stop-requested'
+IDLE_SINCE_TAG = 'foundry:idle-since'
+# The tags the controller's role may write (infra/controller.tf).
+CONTROLLER_TAGS = {STOP_COMMAND_TAG, STOP_REQUESTED_TAG, IDLE_SINCE_TAG}
 HOST_STATES = {'pending': 0, 'running': 16, 'shutting-down': 32, 'terminated': 48,
                'stopping': 64, 'stopped': 80}
 AGENT_STATES = ('online', 'offline', 'absent')
@@ -152,9 +155,12 @@ class World:
         elif op == 'stop-command':
             self.change_stop_command(request)
         elif op == 'tag':
-            if request.get('key') not in (STOP_COMMAND_TAG, STOP_REQUESTED_TAG, 'foundry:users') or not request.get('value'):
-                raise ControlError('tag needs a stop or user-count key and a value')
+            if request.get('key') not in CONTROLLER_TAGS | {'foundry:users'} or not request.get('value'):
+                raise ControlError('tag needs a stop, idle or user-count key and a value')
             self.tags[request['key']] = str(request['value'])
+        elif op == 'idle-since':
+            moment = utc_now() - datetime.timedelta(seconds=float(request['ago']))
+            self.tags[IDLE_SINCE_TAG] = rfc3339(moment)
         elif op == 'fault':
             operation, code = request.get('operation'), request.get('code')
             if operation not in OPERATIONS:
@@ -426,9 +432,9 @@ class AWSHandler(QuietHandler):
         while 'Tag.%d.Key' % index in params:
             tags[params['Tag.%d.Key' % index]] = params.get('Tag.%d.Value' % index, '')
             index += 1
-        if not tags or set(tags) - {STOP_COMMAND_TAG, STOP_REQUESTED_TAG}:
-            # The role may write the two stop tags and no other.
-            return (403, 'UnauthorizedOperation', 'the controller role may write only the two stop tags',
+        if not tags or set(tags) - CONTROLLER_TAGS:
+            return (403, 'UnauthorizedOperation',
+                    'the controller role may write only ' + ', '.join(sorted(CONTROLLER_TAGS)),
                     'refused UnauthorizedOperation')
         world.tags.update(tags)
         answer = ('<?xml version="1.0" encoding="UTF-8"?>\n'

@@ -64,6 +64,12 @@ mock_provider "aws" {
     }
   }
 
+  mock_resource "aws_cloudwatch_event_rule" {
+    defaults = {
+      arn = "arn:aws:events:us-west-2:793680745829:rule/foundry-mock-rule"
+    }
+  }
+
   mock_resource "aws_lambda_function_url" {
     defaults = {
       function_url = "https://mock.lambda-url.us-west-2.on.aws/"
@@ -411,6 +417,7 @@ run "operational_alarms" {
       for alarm in concat([
         aws_cloudwatch_metric_alarm.snapshots_missing,
         aws_cloudwatch_metric_alarm.host_running_long,
+        aws_cloudwatch_metric_alarm.idle_check_failed,
         ], values(aws_cloudwatch_metric_alarm.controller_change_failed)) : (
         alarm.actions_enabled &&
         alarm.alarm_actions == toset(["arn:aws:sns:us-west-2:793680745829:alerts"]) &&
@@ -813,7 +820,7 @@ run "controller_role_is_least_privilege" {
         length(one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).condition) == 2 &&
         anytrue([
           for c in one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).condition :
-          c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested"])
+          c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested", "foundry:idle-since"])
         ]) &&
         anytrue([
           for c in one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).condition :
@@ -821,7 +828,7 @@ run "controller_role_is_least_privilege" {
         ])
       )
     ])
-    error_message = "The controller may tag only the Foundry host, and only with the two stop tags."
+    error_message = "The controller may tag only the Foundry host, and only with the two stop tags and the idle timer."
   }
 
   assert {
@@ -1045,6 +1052,85 @@ run "stop_document_shuts_foundry_down_then_powers_off" {
       !strcontains(aws_ssm_document.shutdown.content, "shutdown --poweroff")
     )
     error_message = "The power-off waits a minute, and foundry-shutdown, which task host:stop runs, never powers the host off."
+  }
+}
+
+# The dev and prod controllers act on the one host, so two schedules could send
+# two stops.
+run "only_the_prod_controller_runs_the_idle_check" {
+  command = plan
+
+  # The mock gives every rule one ARN.
+  override_resource {
+    target = aws_cloudwatch_event_rule.idle_stop
+    values = {
+      arn = "arn:aws:events:us-west-2:793680745829:rule/foundry-idle-stop"
+    }
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_event_rule.idle_stop.name == "foundry-idle-stop" &&
+      aws_cloudwatch_event_rule.idle_stop.schedule_expression == "rate(5 minutes)" &&
+      aws_cloudwatch_event_rule.idle_stop.event_pattern == null
+    )
+    error_message = "The idle check runs every five minutes and on no other event."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_event_target.idle_stop.rule == "foundry-idle-stop" &&
+      aws_cloudwatch_event_target.idle_stop.arn == "arn:aws:lambda:us-west-2:793680745829:function:foundry-prod-controller"
+    )
+    error_message = "The schedule's target is the prod controller."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_event_target.idle_stop.input == "{\"foundry\":\"idle-check\"}" &&
+      strcontains(file("../cmd/lambda/main.go"), "var idleCheckEvent = map[string]string{\"foundry\": \"idle-check\"}\n")
+    )
+    error_message = "The schedule must send exactly the input cmd/lambda takes for the idle check: the function answers any other event as a request."
+  }
+
+  assert {
+    condition = (
+      aws_lambda_permission.idle_stop.function_name == "foundry-prod-controller" &&
+      aws_lambda_permission.idle_stop.action == "lambda:InvokeFunction" &&
+      aws_lambda_permission.idle_stop.principal == "events.amazonaws.com" &&
+      aws_lambda_permission.idle_stop.source_arn == "arn:aws:events:us-west-2:793680745829:rule/foundry-idle-stop"
+    )
+    error_message = "EventBridge may invoke only the prod controller, and only for the foundry-idle-stop rule."
+  }
+}
+
+run "two_failed_idle_checks_alert" {
+  command = plan
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.idle_check_failed.alarm_name == "foundry-idle-check-failed" &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.namespace == "Foundry" &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.metric_name == "IdleCheckFailed" &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.dimensions == tomap({ FunctionName = "foundry-prod-controller" }) &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.period == 300 &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.evaluation_periods == 2 &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.threshold == 1 &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      aws_cloudwatch_metric_alarm.idle_check_failed.treat_missing_data == "notBreaching"
+    )
+    error_message = "The alarm fires on two consecutive five-minute periods with a failed idle check, and a stopped host, which sends none, never fires it."
+  }
+}
+
+# A tag the provider doesn't ignore is one the next apply removes.
+run "a_plan_never_removes_the_controllers_tags" {
+  command = plan
+
+  assert {
+    condition     = strcontains(file("providers.tf"), "keys = concat(local.controller_tag_keys, [local.users_tag])") && contains(local.controller_tag_keys, "foundry:idle-since")
+    error_message = "The provider must ignore every tag the controller writes on the host."
   }
 }
 

@@ -35,7 +35,13 @@ type changer struct {
 	startState    string
 	startErr      error
 	stopErr       error
+	comment       string
 	deadlines     []time.Duration
+}
+
+// RecordIdleSince fails: only the idle check writes the timer.
+func (c *changer) RecordIdleSince(context.Context, time.Time) error {
+	return errors.New("a request wrote the idle timer")
 }
 
 func (c *changer) Start(ctx context.Context) (string, error) {
@@ -49,10 +55,11 @@ func (c *changer) Start(ctx context.Context) (string, error) {
 	return c.startState, c.startErr
 }
 
-func (c *changer) Stop(ctx context.Context) (string, error) {
+func (c *changer) Stop(ctx context.Context, comment string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.stops++
+	c.comment = comment
 	c.record(ctx)
 	if c.stopErr != nil && !errors.Is(c.stopErr, control.ErrStopNotRecorded) {
 		return "", c.stopErr

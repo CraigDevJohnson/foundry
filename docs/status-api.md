@@ -3,6 +3,8 @@
 The controller's HTTP interface: what The Lobby's site asks for its Foundry
 Tool, and what each answer means. It reports the host's status, starts the
 host and stops it ([ADR 0006](adr/0006-the-lobby-starts-and-stops-the-host.md)).
+The same function runs the scheduled [idle check](#the-idle-check), which has
+no route here.
 `task host:start`, `task host:stop` and the Host control workflow
 ([operations](operations.md)) still work beside it.
 
@@ -93,11 +95,42 @@ page content, instance IDs and IP addresses are never in an answer.
 
 ## `GET /admin/server`
 
-This route answers like `GET /server` with one optional field. On a
-`ready` host, `checks.users` is the number of users connected to the active
-world, including the GM. For example, `"users": 0` means the host observed
-zero connections. If the field is absent, show the count as unknown and
-discard any previous value. Never use the count to decide whether to stop.
+This route answers like `GET /server` with two optional fields.
+
+On a `ready` host, `checks.users` is the number of users connected to the
+active world, including the GM. For example, `"users": 0` means the host
+observed zero connections. If the field is absent, show the count as unknown
+and discard any previous value. A caller must never use the count to decide
+whether to stop: a Member's stop needs the Member's confirmation.
+
+`idle_stop_at` is when the [idle check](#the-idle-check) will stop the host if
+nobody joins, 60 minutes after the host went idle:
+
+```json
+{
+  "state": "ready",
+  "join_url": "https://foundry.craigdevjohnson.com/join",
+  "started_at": "2026-10-13T18:00:00Z",
+  "idle_stop_at": "2026-10-13T22:40:00Z",
+  "checked_at": "2026-10-13T22:03:12Z",
+  "checks": {
+    "host": "running",
+    "agent": "online",
+    "foundry": "responding",
+    "stop": "none",
+    "users": 0
+  }
+}
+```
+
+It is present only when EC2 reports the host `running`, the idle timer is from
+this start, no stop is under way and this answer itself finds the host idle:
+its own count is fresh and zero, or no world is open. It is absent when the
+answer can't tell, as when a world is open with no fresh count or the recorded
+stop can't be read. The checks run
+every five minutes, so the time appears up to five minutes after the last user
+left, and the stop follows it by up to five minutes. A time in the past means
+the next check sends the stop if it still finds the host idle.
 
 Only the configured site's IAM role session can read this route. The
 controller checks the Function URL's verified caller before observing the
@@ -107,8 +140,9 @@ get `404` with `{"code":"not_found"}`. Request headers cannot grant access.
 [The Lobby #264](https://github.com/CraigDevJohnson/the-lobby/issues/264)
 can switch `GET /api/foundry/admin/server` to this route after verifying
 the Member's `foundry-admin` grant. Keep `GET /api/foundry/server` on
-`GET /server` for everyone. The player response, start and stop responses,
-and controller logs always omit the count.
+`GET /server` for everyone. The player response and the start and stop
+responses always omit both fields, and the controller logs always omit the
+count.
 
 The [host sampler](operations.md#connected-users) checks for a non-negative
 JSON integer up to `9007199254740991`, the largest safe integer in JavaScript.
@@ -203,6 +237,36 @@ Manager's user guide adds the 5 minutes to that. So a stop the agent misses
 ends, at the latest, about 6 minutes after it was sent, as `failed`, and
 `checks.stop` is `in_progress`, so the host shows `stopping`, until then.
 
+## The idle check
+
+Nobody asks for this one. The EventBridge rule `foundry-idle-stop` invokes the
+prod controller every five minutes with `{"foundry": "idle-check"}` as the
+whole event ([ADR 0009](adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)).
+A Function URL request always arrives inside an event of its own, so no
+request can run the check.
+
+The check observes the host once, as a stop does, and does at most one thing:
+
+| Verdict | When | Action |
+| --- | --- | --- |
+| `off` | EC2 reports the host in any state but `running` | `none` |
+| `stopping` | A stop is under way, as for `state` `stopping` | `none` |
+| `busy` | The count is fresh and above zero | `clear_timer`, if one runs |
+| `idle` | The count is fresh and zero, or the join page gave a complete answer within the size limit with a status other than 200: no world is open, or Foundry is down behind nginx | `start_timer`, or `send_stop` once the timer is 60 minutes old |
+| `unreadable` | Anything else: EC2 or the recorded stop can't be read, EC2 gave no start time, the join page doesn't answer, or a world is open with no fresh count | `clear_timer`, if one may run |
+
+The timer is the host's `foundry:idle-since` tag, in RFC 3339 UTC. An empty
+value means no timer. A time from before EC2's `LaunchTime` doesn't count. When
+the stop recorded on the host is from this start and later than the timer, the
+60 minutes count from that stop.
+
+`send_stop` first writes the timer again with the time of this check, and sends
+nothing if that write fails. A stop that fails in any way, even one that was
+sent and never recorded, is therefore tried again only after another 60
+minutes. It then sends `foundry-stop` and records it exactly as
+`POST /server/stop` does, so the status shows `stopping` and then `stopped`. Its Systems Manager
+comment says the idle check sent it.
+
 ## Who asked
 
 Each start and stop writes a `start` or `stop` log line with what happened
@@ -214,6 +278,7 @@ caller is the role in `FOUNDRY_SITE_ROLE_ARN`, the line also carries `member`,
 the Member the site named in `X-Lobby-Member`, or `unreadable` when that is not
 a plain email address. Any other caller's `X-Lobby-Member` is ignored. On a
 developer's computer there is no request context, and `caller` is `local`. A
+stop the [idle check](#the-idle-check) sent has the caller `idle-stop`. A
 stop refused for its missing confirmation is logged too, with the outcome
 `confirmation_required`.
 
@@ -288,6 +353,12 @@ warning and says why. Reasons are fixed categories: `observed`, `no_record`,
 when it cannot read EC2 or when [certificate renewal is due](operations.md#certificate-renewal)
 (`certificate=renewal_due`).
 
+Each idle check writes one `idle_check` line with its `verdict`, its `action`,
+and the same checks and reasons as a `status` line. It never holds the count.
+A stop it sends writes a `stop` line too. There an agent that is offline is
+`failed`, not `refused_agent_offline`, because nobody is there to read a
+refusal.
+
 Every request also writes a `request` line with the method, the route
 pattern (never the path), the status code and the time taken. No line carries
 a header or a body, and only a start or stop line carries the Member.
@@ -301,6 +372,11 @@ from Lambda's `AWS_LAMBDA_FUNCTION_NAME`. The [alarm](operations.md#alerts)
 uses the function count so a failure alerts only its own environment.
 Caller, Member and command ID stay out of the metric dimensions. Successes
 and refusals emit no metric.
+
+An `unreadable` idle check, and one that couldn't write its timer, counts one
+`IdleCheckFailed` in the same namespace, by `FunctionName`. An `unreadable`
+check in the first 10 minutes after a start counts nothing, because the host
+may still be booting.
 
 ## Configuration
 
@@ -324,8 +400,8 @@ locally.
 The runtime needs `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation`
 and `ssm:GetCommandInvocation` to observe, `ec2:StartInstances` on the host to
 start it, `ssm:SendCommand` on the host and the `foundry-stop` document and
-`ec2:CreateTags` on the host for its two stop tags to stop it, and its own log
-group. It can't call `ec2:StopInstances` or send any other
+`ec2:CreateTags` on the host for its two stop tags to stop it and for the
+`foundry:idle-since` timer, and its own log group. It can't call `ec2:StopInstances` or send any other
 command.
 
 ## Running it locally

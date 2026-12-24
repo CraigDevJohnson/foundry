@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -9,6 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aws/aws-lambda-go/events"
+
+	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
 )
 
 func environment(overrides map[string]string) func(string) string {
@@ -63,9 +68,62 @@ func TestValidConfigurationServesWithoutAWS(t *testing.T) {
 		t.Fatal(err)
 	}
 	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	handler.Router().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if recorder.Code != http.StatusNoContent || recorder.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("%d %v", recorder.Code, recorder.Header())
+	}
+}
+
+// Only the schedule's exact input runs the idle check. Everything else goes to
+// the routes, as it did before the check, whatever a caller of the Function URL
+// puts in its request.
+func TestOnlyTheScheduleRunsTheIdleCheck(t *testing.T) {
+	const input = `{"foundry":"idle-check"}`
+	request := func(path, query, body string) string {
+		event, err := json.Marshal(events.LambdaFunctionURLRequest{
+			Version: "2.0", RawPath: path, RawQueryString: query, Body: body,
+			Headers:               map[string]string{"foundry": "idle-check"},
+			QueryStringParameters: map[string]string{"foundry": "idle-check"},
+			RequestContext: events.LambdaFunctionURLRequestContext{
+				HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: http.MethodPost, Path: path},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(event)
+	}
+	for _, test := range []struct {
+		name, payload  string
+		checks, routed int
+		wantErr        bool
+	}{
+		{"schedule", input, 1, 0, false},
+		{"schedule, spaced", `{ "foundry" : "idle-check" }`, 1, 0, false},
+		{"body", request("/", "", input), 0, 1, false},
+		{"query", request("/server", "foundry=idle-check", input), 0, 1, false},
+		{"path", request("/idle-check", "", ""), 0, 1, false},
+		{"extra field", `{"foundry":"idle-check","rawPath":"/healthz"}`, 0, 1, false},
+		{"other value", `{"foundry":"stop"}`, 0, 1, false},
+		{"other case", `{"Foundry":"idle-check"}`, 0, 1, false},
+		{"plain scheduled event", `{"source":"aws.events","detail-type":"Scheduled Event","detail":{"foundry":"idle-check"}}`, 0, 1, false},
+		{"empty", `{}`, 0, 1, false},
+		{"null", `null`, 0, 1, false},
+		{"not an object", `["foundry","idle-check"]`, 0, 0, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checks, routed := 0, 0
+			handle := function(
+				lambdaurl.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					routed++
+					w.WriteHeader(http.StatusNoContent)
+				})),
+				func(context.Context) { checks++ })
+			_, err := handle(t.Context(), json.RawMessage(test.payload))
+			if checks != test.checks || routed != test.routed || (err != nil) != test.wantErr {
+				t.Errorf("%d checks, %d requests, err=%v", checks, routed, err)
+			}
+		})
 	}
 }
 

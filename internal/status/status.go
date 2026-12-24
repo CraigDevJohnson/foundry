@@ -36,6 +36,10 @@ const (
 	StopRequestedTag = "foundry:stop-requested"
 )
 
+// IdleSinceTag holds when the idle check (internal/api) first saw nobody using
+// the host, in RFC 3339, or nothing while no timer runs.
+const IdleSinceTag = "foundry:idle-since"
+
 // invocationGrace is how long after a stop was sent Systems Manager may still
 // answer that it has no such invocation: it records one only once the command
 // is under way, eventually.
@@ -76,12 +80,14 @@ type Observation struct {
 // started it, which EC2 resets on every start; it is zero when EC2 gave none.
 // StopCommand and StopRequested are the host's stop tags, empty when absent.
 // Users is the latest fresh count from this launch, nil when unknown.
+// IdleSince is the idle timer started in this launch, zero when there is none.
 type HostObservation struct {
 	Observation
 	LaunchTime    time.Time
 	StopCommand   string
 	StopRequested string
 	Users         *uint64
+	IdleSince     time.Time
 }
 
 type SSMObservation struct {
@@ -186,6 +192,16 @@ func userCount(tag string, launched, finished time.Time) *uint64 {
 	return &users
 }
 
+// idleSince reads the idle timer. As with a stop, one from before EC2 last
+// started the host never counts, so a new start discards it without a write.
+func idleSince(tag string, launched time.Time) time.Time {
+	since, err := time.Parse(time.RFC3339, tag)
+	if err != nil || launched.IsZero() || since.Before(launched) {
+		return time.Time{}
+	}
+	return since.UTC()
+}
+
 func (s *Service) now() time.Time {
 	if s.Now != nil {
 		return s.Now()
@@ -208,7 +224,7 @@ func (s *Service) host(ctx context.Context) (HostObservation, string) {
 		return hostObservation("unknown", "unexpected_record"), ""
 	}
 	count := 0
-	var state, stopCommand, stopRequested, usersTag string
+	var state, stopCommand, stopRequested, usersTag, idleTag string
 	var usersTagCount int
 	var launched time.Time
 	for _, reservation := range output.Reservations {
@@ -225,6 +241,8 @@ func (s *Service) host(ctx context.Context) (HostObservation, string) {
 					stopCommand = aws.ToString(tag.Value)
 				case StopRequestedTag:
 					stopRequested = aws.ToString(tag.Value)
+				case IdleSinceTag:
+					idleTag = aws.ToString(tag.Value)
 				case "foundry:users":
 					usersTagCount++
 					usersTag = aws.ToString(tag.Value)
@@ -243,6 +261,7 @@ func (s *Service) host(ctx context.Context) (HostObservation, string) {
 		result := hostObservation(state, "observed")
 		result.LaunchTime = launched
 		result.StopCommand, result.StopRequested = stopCommand, stopRequested
+		result.IdleSince = idleSince(idleTag, launched)
 		if state != "running" || usersTagCount != 1 {
 			usersTag = ""
 		}
