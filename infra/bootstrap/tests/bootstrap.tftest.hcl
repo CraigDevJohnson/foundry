@@ -209,16 +209,22 @@ run "controllers_stay_private" {
       !contains(tolist(s.actions), "lambda:AddPermission") || anytrue([
         for c in s.condition : c.test == "StringEquals" && c.variable == "lambda:Principal" &&
         toset(c.values) == toset(["arn:aws:iam::793680745829:role/site-dev-server", "arn:aws:iam::793680745829:role/site-prod-server"])
-      ])
+        ]) || (
+        s.resources == toset(["arn:aws:lambda:us-west-2:793680745829:function:foundry-prod-controller"]) &&
+        anytrue([
+          for c in s.condition : c.test == "StringEquals" && c.variable == "lambda:Principal" &&
+          toset(c.values) == toset(["events.amazonaws.com"])
+        ])
+      )
     ])
-    error_message = "A controller may only be opened to The Lobby's site roles."
+    error_message = "A controller may only be opened to The Lobby's site roles, and the prod controller to EventBridge for the idle check."
   }
 
   assert {
     condition = alltrue([
       for s in data.aws_iam_policy_document.deployer.statement :
       length(setintersection(s.actions, toset(["lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig", "lambda:AddPermission", "lambda:*"]))) == 0 ||
-      s.sid == "FunctionUrlIamOnly" || s.sid == "InvokeGrantsToTheSiteOnly"
+      contains(["FunctionUrlIamOnly", "InvokeGrantsToTheSiteOnly", "InvokeGrantToEventBridge"], s.sid)
     ])
     error_message = "No other statement may grant Function URL or invoke permission changes."
   }
@@ -239,21 +245,21 @@ run "alerts_go_only_to_the_alerts_topic" {
   }
 
   # events:TargetArn lists every target in the request: a plain operator
-  # would pass when any one of them is the alerts topic.
+  # would pass when any one of them is allowed.
   assert {
     condition = alltrue([
       for s in data.aws_iam_policy_document.deployer.statement :
       !contains(tolist(s.actions), "events:PutTargets") || (
         anytrue([
           for c in s.condition : c.test == "ForAllValues:ArnEquals" && c.variable == "events:TargetArn" &&
-          toset(c.values) == toset(["arn:aws:sns:us-west-2:793680745829:alerts"])
+          toset(c.values) == toset(["arn:aws:sns:us-west-2:793680745829:alerts", "arn:aws:lambda:us-west-2:793680745829:function:foundry-prod-controller"])
         ]) &&
         anytrue([
           for c in s.condition : c.test == "Null" && c.variable == "events:TargetArn" && toset(c.values) == toset(["false"])
         ])
       )
     ])
-    error_message = "Every target the stop rule gets must be the alerts topic."
+    error_message = "Every target a rule gets must be the alerts topic or the prod controller."
   }
 }
 
@@ -506,10 +512,10 @@ run "boundary_keeps_roles_to_foundry" {
       for s in data.aws_iam_policy_document.boundary.statement :
       !contains(tolist(s.actions), "ec2:CreateTags") || s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"]) || anytrue([
         for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" &&
-        toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested"])
+        toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested", "foundry:idle-since"])
       ])
     ])
-    error_message = "Instance tagging is limited to the controller's two stop tags."
+    error_message = "Instance tagging is limited to the controller's two stop tags and its idle timer."
   }
 }
 

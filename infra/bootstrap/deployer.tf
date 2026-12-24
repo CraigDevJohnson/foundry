@@ -132,8 +132,13 @@ locals {
     "arn:aws:ec2:${local.region}:${local.account}:elastic-ip/*",
   ]
 
-  # The controller records a stop on the host under these tags (controller.tf).
-  stop_tag_keys = ["foundry:stop-command", "foundry:stop-requested"]
+  # The controller keeps the latest stop and the idle timer on the host under
+  # these tags (controller.tf).
+  controller_tag_keys = ["foundry:stop-command", "foundry:stop-requested", "foundry:idle-since"]
+
+  # The one controller that the idle check's schedule may invoke
+  # (controller.tf, ADR 0009).
+  idle_stop_function = "arn:aws:lambda:${local.region}:${local.account}:function:foundry-prod-controller"
 }
 
 data "aws_iam_openid_connect_provider" "github" {
@@ -300,7 +305,7 @@ data "aws_iam_policy_document" "boundary" {
     condition {
       test     = "ForAllValues:StringEquals"
       variable = "aws:TagKeys"
-      values   = local.stop_tag_keys
+      values   = local.controller_tag_keys
     }
 
     condition {
@@ -356,8 +361,9 @@ resource "aws_iam_role" "deployer" {
 # to Foundry's names or tags wherever the action allows it. Fixed rules hold
 # whatever a commit says: it never makes a role or changes who may assume
 # one, and gives a role a policy only inside the boundary, which stays on; a Function URL is AWS_IAM only and a call is
-# granted only to The Lobby's site roles; alarms and the stop rule notify
-# only the alerts topic; and nothing reads a parameter or secret.
+# granted only to The Lobby's site roles, and on the prod controller to
+# EventBridge; alarms notify only the alerts topic; a rule's targets are only
+# that topic and the prod controller; and nothing reads a parameter or secret.
 data "aws_iam_policy_document" "deployer" {
   # OpenTofu state: the infra root's key and lock file.
   statement {
@@ -584,6 +590,21 @@ data "aws_iam_policy_document" "deployer" {
     }
   }
 
+  # The idle check's schedule. IAM can't make a grant name the rule: Lambda has
+  # no condition key for that, so controller.tf sets it and its plan test
+  # checks it.
+  statement {
+    sid       = "InvokeGrantToEventBridge"
+    actions   = ["lambda:AddPermission"]
+    resources = [local.idle_stop_function]
+
+    condition {
+      test     = "StringEquals"
+      variable = "lambda:Principal"
+      values   = ["events.amazonaws.com"]
+    }
+  }
+
   # CloudWatch Logs: the controllers' log groups.
   statement {
     sid = "LogGroups"
@@ -599,11 +620,12 @@ data "aws_iam_policy_document" "deployer" {
     resources = local.log_groups
   }
 
-  # DescribeLogGroups takes no resource. It returns names and settings, never
-  # log lines.
+  # DescribeLogGroups takes no resource, and returns names and settings, never
+  # log lines. Alarm settings hold no secrets, and are read on every alarm,
+  # because a refused read would fail every plan.
   statement {
-    sid       = "LogGroupList"
-    actions   = ["logs:DescribeLogGroups"]
+    sid       = "LogGroupAndAlarmRead"
+    actions   = ["cloudwatch:DescribeAlarms", "logs:DescribeLogGroups"]
     resources = ["*"]
   }
 
@@ -631,17 +653,10 @@ data "aws_iam_policy_document" "deployer" {
     resources = [local.alarms]
   }
 
-  # Alarm settings hold no secrets. On every alarm, because a refused read
-  # would fail every plan.
+  # The foundry-stop-failed rule, whose only target is the alerts topic, and
+  # the foundry-idle-stop schedule, whose only target is the prod controller.
   statement {
-    sid       = "AlarmRead"
-    actions   = ["cloudwatch:DescribeAlarms"]
-    resources = ["*"]
-  }
-
-  # The foundry-stop-failed rule, whose only target is the alerts topic.
-  statement {
-    sid = "StopRule"
+    sid = "Rules"
     actions = [
       "events:DeleteRule",
       "events:DescribeRule",
@@ -658,16 +673,18 @@ data "aws_iam_policy_document" "deployer" {
   }
 
   # events:TargetArn holds every target in the request, so each must be the
-  # alerts topic (ForAllValues), and a request must name one (Null).
+  # alerts topic or the prod controller (ForAllValues), and a request must name
+  # one (Null). One statement for both rules keeps the policy under its size
+  # cap (tests/size.tftest.hcl).
   statement {
-    sid       = "StopRuleTargetsOnlyAlerts"
+    sid       = "RuleTargets"
     actions   = ["events:PutTargets"]
     resources = [local.rules]
 
     condition {
       test     = "ForAllValues:ArnEquals"
       variable = "events:TargetArn"
-      values   = [local.alerts_topic_arn]
+      values   = [local.alerts_topic_arn, local.idle_stop_function]
     }
 
     condition {
