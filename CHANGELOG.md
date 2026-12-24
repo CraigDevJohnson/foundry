@@ -6,6 +6,10 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- The host's [connected-user count](docs/operations.md#connected-users) reaches
+  AWS. The sampler's AWS CLI stopped before any call because its unit's user
+  has no home directory, so the count was never published and
+  `checks.users` was always absent.
 - The host [stops by itself](docs/operations.md#idle-stop) after 60 minutes
   with nobody connected, or with no world open.
   [Admin status](docs/status-api.md#get-adminserver) says when, and an alarm
