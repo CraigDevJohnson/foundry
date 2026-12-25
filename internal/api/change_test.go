@@ -337,10 +337,10 @@ func TestStopNeedsTheConfirmation(t *testing.T) {
 	}
 }
 
-func TestUsersDoNotChangeStartOrStop(t *testing.T) {
+func TestUsersAndWorldDoNotChangeStartOrStop(t *testing.T) {
 	for _, users := range []uint64{0, 876543210123} {
 		r := readyHost
-		r.Host.Users = &users
+		r.Host.Users, r.Host.World = &users, "test-world"
 		change := &changer{}
 		h, logs := changeServer(fixed(r), change)
 		start := post(h, "/server/start", "")
@@ -352,8 +352,10 @@ func TestUsersDoNotChangeStartOrStop(t *testing.T) {
 			t.Fatalf("starts=%d stops=%d", starts, stops)
 		}
 		for _, output := range []string{start.Body.String(), stop.Body.String(), logs.String()} {
-			if strings.Contains(output, "users") || strings.Contains(output, "876543210123") {
-				t.Errorf("user count exposed: %s", output)
+			for _, private := range []string{"users", "876543210123", "world"} {
+				if strings.Contains(output, private) {
+					t.Errorf("%q exposed: %s", private, output)
+				}
 			}
 		}
 	}

@@ -696,6 +696,71 @@ func TestLambdaServerUsers(t *testing.T) {
 	}
 }
 
+// Both status routes name the open world on a ready host. Nothing else in the
+// answer or the logs changes with the tag, and no log line holds the ID.
+func TestLambdaServerWorld(t *testing.T) {
+	stamp := strconv.FormatInt(now.Unix(), 10)
+	stale := strconv.FormatInt(now.Add(-31*time.Second).Unix(), 10)
+	future := strconv.FormatInt(now.Add(time.Second).Unix(), 10)
+	beforeLaunch := strconv.FormatInt(hourAgo.Add(-time.Second).Unix(), 10)
+	read := func(t *testing.T, path, tag, page string) (answer map[string]any, logged string) {
+		observer := service(
+			ec2Func(func(context.Context) (*ec2.DescribeInstancesOutput, error) {
+				out := running(hourAgo)
+				out.Reservations[0].Instances[0].Tags = []ec2types.Tag{{Key: aws.String("foundry:users"), Value: aws.String(stamp + ":2")}}
+				if tag != "" {
+					out.Reservations[0].Instances[0].Tags = append(out.Reservations[0].Instances[0].Tags,
+						ec2types.Tag{Key: aws.String("foundry:world"), Value: aws.String(tag)})
+				}
+				return out, nil
+			}),
+			ssmFunc(func(context.Context) (*ssm.DescribeInstanceInformationOutput, error) {
+				return &ssm.DescribeInstanceInformationOutput{}, nil
+			}),
+			probeFunc(func(context.Context) status.HTTPSObservation {
+				return status.HTTPSObservation{Observation: status.Observation{State: page}}
+			}))
+		h, logs := changeServer(observer, &changer{})
+		response, err := lambdaurl.Wrap(h)(t.Context(), statusRequest(path, siteSession+"site"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkLambdaResponse(t, response, http.StatusOK, `"state":`)
+		if err := json.Unmarshal([]byte(response.Body), &answer); err != nil {
+			t.Fatal(err)
+		}
+		return answer, logs.String()
+	}
+	for _, path := range []string{"/server", "/admin/server"} {
+		for _, test := range []struct{ name, tag, page, world string }{
+			{"open", stamp + ":test-world", "responding", "test-world"},
+			{"unresponsive", stamp + ":test-world", "unreachable", ""},
+			{"no world open", stamp + ":", "responding", ""},
+			{"failed reading", "unknown", "responding", ""},
+			{"stale", stale + ":test-world", "responding", ""},
+			{"future", future + ":test-world", "responding", ""},
+			{"before launch", beforeLaunch + ":test-world", "responding", ""},
+			{"malformed", stamp + ":A Test Campaign", "responding", ""},
+		} {
+			t.Run(path+" "+test.name, func(t *testing.T) {
+				got, logged := read(t, path, test.tag, test.page)
+				want, _ := read(t, path, "", test.page)
+				if test.world != "" {
+					want["checks"].(map[string]any)["world"] = test.world
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("got %v, want %v", got, want)
+				}
+				for _, private := range []string{"test-world", "Test Campaign", "world"} {
+					if strings.Contains(logged, private) {
+						t.Errorf("the log holds %q: %s", private, logged)
+					}
+				}
+			})
+		}
+	}
+}
+
 func checkLambdaResponse(t *testing.T, response events.LambdaFunctionURLResponse, code int, body string) {
 	t.Helper()
 	if response.StatusCode != code || response.IsBase64Encoded || response.Headers["Cache-Control"] != "no-store" {

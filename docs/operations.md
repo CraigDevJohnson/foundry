@@ -414,13 +414,18 @@ Every ten seconds, `foundry-users.timer` runs an unprivileged
 `http://127.0.0.1:30000/api/status` on the host. nginx returns 404 for
 that path on both public ports. Leave the raw response on the host.
 
-The sampler writes one EC2 tag, `foundry:users`, on its own instance.
-The value is `<Unix seconds>:<count>` for a valid active world or
+The sampler writes two EC2 tags, `foundry:users` and `foundry:world`, on its own
+instance. One call writes both, so they always come from the same read. A
+failed write can leave the last tags in place. The controller accepts the count
+and the world for at most 30 seconds.
+
+Anyone with AWS access to the instance tags or corresponding audit records may
+see the numbers and the open world's ID. Player names, the world's title and
+the rest of the response are never sent.
+
+`foundry:users` is `<Unix seconds>:<count>` for a valid active world or
 `unknown` if the read fails, exceeds two seconds or 64 KiB, or lacks
-a valid count. A failed write can leave the last tag in place. The
-[admin route](status-api.md#get-adminserver) accepts the count for at most
-30 seconds. Anyone with AWS access to the instance tags or corresponding
-audit records may see these numbers. No names or game identifiers are sent.
+a valid count. The [admin route](status-api.md#get-adminserver) reports it.
 
 Once the sampler has seen somebody connected, it adds the last time it did, in
 Unix seconds: `<Unix seconds>:<count>:<last busy>`, or `unknown:<last busy>`.
@@ -429,11 +434,25 @@ than the timer. The sampler keeps
 it in `/run/foundry-users`, so a reboot forgets it. If that file is missing or
 damaged, the tag has no last time and the count works as before.
 
+`foundry:world` has one of three forms
+([ADR 0010](adr/0010-name-the-open-world-in-a-tag-of-its-own.md)):
+
+| Value | Meaning |
+| --- | --- |
+| `<Unix seconds>:<id>` | Foundry answered, and the world with this ID is open. |
+| `<Unix seconds>:` | Foundry answered, and no world is open: `active` in its status is `false`. |
+| `unknown` | The read failed or exceeded the same limits, `active` is neither `true` nor `false`, or a world is open and its ID is missing or malformed. |
+
+An ID is 1 to 64 lowercase letters, digits and hyphens, and starts with a letter
+or a digit. Both [status routes](status-api.md#the-open-world) report it. The
+idle stop ignores this tag.
+
 To enable this on an existing host, follow these steps in order.
 
 1. Have Craig review and apply only the `aws_iam_role_policy.host` change
-   by hand. The new permission allows the host to set only its own
-   `foundry:users` tag. Check the plan for unrelated changes first.
+   by hand. The permission allows the host to set only its own
+   `foundry:users` and `foundry:world` tags. Check the plan for unrelated
+   changes first.
 2. Run [Deploy](../infra/README.md#the-deploy-role) to update the controllers
    and the `foundry-proxy-setup` document. Keep rebuild off.
 3. With nobody playing or preparing, run [Host control **proxy**](#the-reverse-proxy)
@@ -452,6 +471,30 @@ tag as no count. With a world open, its idle check then fails, and
 `foundry-idle-check-failed` fires after two checks. To test it, wait until
 Foundry Admin shows a stop time. Then connect for about 15 seconds and leave
 before the next check. The time moves to an hour after you left.
+
+A host whose sampler doesn't send the open world yet needs steps 1 to 3 again,
+in that order.
+
+- **Step 1 comes before the others.** The sampler writes both tags in one call.
+  Without the new permission EC2 refuses that call, and the count stops too.
+  With a world open, `foundry-idle-check-failed` then fires after two checks.
+  The deploy role can't change the host's role, so a Deploy without step 1 fails
+  at that change and can still update the rest.
+- **Step 3 comes after step 2** because **proxy** installs the sampler that the
+  last Deploy put in its document. Run earlier, it installs the old sampler
+  again and does no harm.
+- **Between steps 2 and 3 everything works as before.** The new controllers leave
+  `checks.world` out until the host writes the tag. An older controller ignores
+  the tag.
+
+To check it, read the tag with a world open and again with none. Keep the output
+out of shared logs:
+
+```sh
+aws ec2 describe-tags --profile workloads-readonly \
+  --filters Name=resource-id,Values=i-05dfb9abbc1caac32 Name=key,Values=foundry:world \
+  --query 'Tags[0].Value' --output text
+```
 
 If the count stays unknown, check `systemctl list-timers foundry-users.timer`
 and `systemctl show foundry-users.service -p Result` on the host. A successful

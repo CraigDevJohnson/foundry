@@ -50,7 +50,8 @@ URL, AWS role or command: those come only from the function's configuration.
     "host": "running",
     "agent": "online",
     "foundry": "responding",
-    "stop": "none"
+    "stop": "none",
+    "world": "test-world"
   }
 }
 ```
@@ -74,7 +75,8 @@ URL, AWS role or command: those come only from the function's configuration.
 - `started_at`: when EC2 last started the host (its `LaunchTime`), only while
   EC2 reports `pending` or `running` and gives a time. Left out otherwise.
 - `checked_at`: when the observation finished.
-- `checks` contains four observations about the host.
+- `checks` contains four observations about the host and, optionally, the open
+  world.
 
   | Check | Values | Meaning |
   | --- | --- | --- |
@@ -82,10 +84,17 @@ URL, AWS role or command: those come only from the function's configuration.
   | `agent` | `online`, `offline`, `unknown`, `not_checked` | Whether the Systems Manager agent is connected. A missing record is `unknown`, not `offline` |
   | `foundry` | `responding`, `unexpected_response`, `unreachable`, `unknown`, `not_checked` | Whether the join page answered HTTP 200 within the time and size limits |
   | `stop` | `none`, `in_progress`, `succeeded`, `failed`, `unknown`, `not_checked` | The stop recorded on the host, if it was sent since EC2 last started the host: none, still running (or being cancelled), done (Foundry is down and the host powers off a minute later), or failed, timed out or cancelled (the host stays on). A stop whose record Systems Manager no longer keeps is `none`: it can't still be running |
+  | `world` | An ID, or left out | The open world's ID, only on a `ready` host |
 
   `agent`, `foundry` and `stop` are `not_checked` unless EC2 reports the host
   `running`; `stop` is also `not_checked` when a stop is recorded on the host
   but EC2 gave no start time to tell whether it was sent since.
+
+  `world` is 1 to 64 lowercase letters, digits and hyphens, and starts with a
+  letter or a digit. It is left out when no world is open or the controller
+  can't tell which one is. Nothing else in the answer changes then, and a
+  caller must discard any previous value. The answers to a start and a stop
+  never carry it. [The open world](#the-open-world) has the rules.
 
 Times are UTC in RFC 3339 with whole seconds. Reasons, raw provider errors,
 page content, instance IDs and IP addresses are never in an answer.
@@ -93,9 +102,23 @@ page content, instance IDs and IP addresses are never in an answer.
 `404` with `{"code": "no_server"}` when EC2 reports the configured instance
 `terminated` or does not find it, for example in the middle of a rebuild.
 
+### The open world
+
+The controller reads the ID from the host's
+[`foundry:world` tag](operations.md#connected-users) in its existing EC2 read.
+It accepts the ID by the rule it uses for the connected count: not from before
+this launch, not in the future, and at most 30 seconds old when the observation
+finishes. A missing, malformed or older value means no field. After a switch of
+worlds, the answer can name the earlier world until the host's next sample,
+normally ten seconds and at most 30.
+
+The ID is the name of the world's folder. The world's title is never in an
+answer. [ADR 0010](adr/0010-name-the-open-world-in-a-tag-of-its-own.md) has the
+reasons.
+
 ## `GET /admin/server`
 
-This route answers like `GET /server` with two optional fields.
+This route answers like `GET /server` with two more optional fields.
 
 On a `ready` host, `checks.users` is the number of users connected to the
 active world, including the GM. For example, `"users": 0` means the host
@@ -119,6 +142,7 @@ last connected if that is later:
     "agent": "online",
     "foundry": "responding",
     "stop": "none",
+    "world": "test-world",
     "users": 0
   }
 }
@@ -143,7 +167,7 @@ can switch `GET /api/foundry/admin/server` to this route after verifying
 the Member's `foundry-admin` grant. Keep `GET /api/foundry/server` on
 `GET /server` for everyone. The player response and the start and stop
 responses always omit both fields, and the controller logs always omit the
-count.
+count and the open world.
 
 The [host sampler](operations.md#connected-users) checks for a non-negative
 JSON integer up to `9007199254740991`, the largest safe integer in JavaScript.
@@ -271,6 +295,8 @@ count beside it is. The controller ignores a time that is malformed, from
 before EC2's `LaunchTime` or later than the observation, and still reads the
 count. The check never writes this time to the timer.
 
+The check ignores the `foundry:world` tag, even when it says no world is open.
+
 `send_stop` first writes the timer again with the time of this check, and sends
 nothing if that write fails. A stop that fails in any way, even one that was
 sent and never recorded, is therefore tried again only after another 60
@@ -365,7 +391,8 @@ when it cannot read EC2 or when [certificate renewal is due](operations.md#certi
 (`certificate=renewal_due`).
 
 Each idle check writes one `idle_check` line with its `verdict`, its `action`,
-and the same checks and reasons as a `status` line. It never holds the count.
+and the same checks and reasons as a `status` line. It never holds the count or
+the open world.
 A stop it sends writes a `stop` line too. There an agent that is offline is
 `failed`, not `refused_agent_offline`, because nobody is there to read a
 refusal.

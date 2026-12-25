@@ -38,7 +38,8 @@ locals {
     data_volume_device = local.data_volume_device
   })
 
-  users_tag = "foundry:users"
+  # The host's sampler writes these on its own instance, in one call.
+  sampler_tag_keys = ["foundry:users", "foundry:world"]
 
   # Workloads us-west-2 alerts topic, owned by aws-setup (aws-design §7).
   alerts_topic_arn = "arn:aws:sns:${local.region}:${local.workloads_account_id}:alerts"
@@ -102,7 +103,7 @@ data "aws_iam_policy_document" "host" {
   }
 
   statement {
-    sid       = "PublishOwnUserCount"
+    sid       = "PublishOwnSample"
     actions   = ["ec2:CreateTags"]
     resources = ["arn:aws:ec2:${local.region}:${local.workloads_account_id}:instance/*"]
 
@@ -121,7 +122,7 @@ data "aws_iam_policy_document" "host" {
     condition {
       test     = "ForAllValues:StringEquals"
       variable = "aws:TagKeys"
-      values   = [local.users_tag]
+      values   = local.sampler_tag_keys
     }
 
     condition {

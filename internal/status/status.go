@@ -80,6 +80,8 @@ type Observation struct {
 // started it, which EC2 resets on every start; it is zero when EC2 gave none.
 // StopCommand and StopRequested are the host's stop tags, empty when absent.
 // Users is the latest fresh count from this launch, nil when unknown.
+// World is the open world's ID from an equally fresh sample, empty when there
+// is none or it is unknown.
 // LastBusy is when the host last saw somebody connected in this launch, however
 // old the count is; it is zero when there is no such time.
 // IdleSince is the idle timer started in this launch, zero when there is none.
@@ -89,6 +91,7 @@ type HostObservation struct {
 	StopCommand   string
 	StopRequested string
 	Users         *uint64
+	World         string
 	LastBusy      time.Time
 	IdleSince     time.Time
 }
@@ -146,7 +149,7 @@ type Service struct {
 // and stops checked, independently of each other. Each call has
 // ProviderTimeout, shortened by any deadline on ctx.
 func (s *Service) Observe(ctx context.Context) Report {
-	host, usersTag := s.host(ctx)
+	host, sample := s.host(ctx)
 	ssmObservation := SSMObservation{Observation: Observation{State: "not_checked", Reason: "host_not_running"}}
 	https := HTTPSObservation{Observation: Observation{State: "not_checked", Reason: "host_not_running"}}
 	stop := StopObservation{Observation: Observation{State: "not_checked", Reason: "host_not_running"}}
@@ -169,9 +172,19 @@ func (s *Service) Observe(ctx context.Context) Report {
 		pending.Wait()
 	}
 	finished := s.now().UTC()
-	host.Users, host.LastBusy = connectedUsers(usersTag, host.LaunchTime, finished)
+	host.Users, host.LastBusy = connectedUsers(sample.users, host.LaunchTime, finished)
+	host.World = openWorld(sample.world, host.LaunchTime, finished)
 	return Report{Host: host, SSM: ssmObservation, HTTPS: https, Stop: stop, ObservedAt: finished}
 }
+
+// samplerTags are the host's sampler's two tags as EC2 gave them, each empty
+// when the host isn't running or has no such tag.
+type samplerTags struct {
+	users, world string
+}
+
+// maxSampleAge is how old a sample may be and still say what is true now.
+const maxSampleAge = 30 * time.Second
 
 // usersTagPattern is what the host's sampler publishes: when it sampled and the
 // count, or "unknown", then the last time it saw somebody if it has one. Any
@@ -187,7 +200,7 @@ func connectedUsers(tag string, launched, finished time.Time) (*uint64, time.Tim
 		return nil, time.Time{}
 	}
 	sampled, lastBusy := sampledAt(fields[1], launched, finished), sampledAt(fields[3], launched, finished)
-	if sampled.IsZero() || finished.Sub(sampled) > 30*time.Second {
+	if sampled.IsZero() || finished.Sub(sampled) > maxSampleAge {
 		return nil, lastBusy
 	}
 	users, err := strconv.ParseUint(fields[2], 10, 53) // Exact in JavaScript.
@@ -195,6 +208,24 @@ func connectedUsers(tag string, launched, finished time.Time) (*uint64, time.Tim
 		return nil, lastBusy
 	}
 	return &users, lastBusy
+}
+
+// worldTagPattern is the sampler's other tag when it names a world: when it
+// sampled and the world's ID. It writes no ID while no world is open, and
+// "unknown" when it can't tell.
+var worldTagPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,18}):([a-z0-9][a-z0-9-]{0,63})$`)
+
+// openWorld reads the sampler's tag into HostObservation's World.
+func openWorld(tag string, launched, finished time.Time) string {
+	fields := worldTagPattern.FindStringSubmatch(tag)
+	if fields == nil {
+		return ""
+	}
+	sampled := sampledAt(fields[1], launched, finished)
+	if sampled.IsZero() || finished.Sub(sampled) > maxSampleAge {
+		return ""
+	}
+	return fields[2]
 }
 
 // sampledAt reads one of the sampler's times, in Unix seconds. It is zero for
@@ -228,29 +259,30 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
-func (s *Service) host(ctx context.Context) (HostObservation, string) {
+func (s *Service) host(ctx context.Context) (HostObservation, samplerTags) {
 	ctx, cancel := context.WithTimeout(ctx, ProviderTimeout)
 	defer cancel()
 	output, err := s.EC2.DescribeInstances(ctx, &ec2.DescribeInstancesInput{InstanceIds: []string{s.Config.InstanceID}})
 	if err != nil {
 		var apiError smithy.APIError
 		if errors.As(err, &apiError) && apiError.ErrorCode() == "InvalidInstanceID.NotFound" {
-			return hostObservation("not_found", "no_record"), ""
+			return hostObservation("not_found", "no_record"), samplerTags{}
 		}
-		return hostObservation("unknown", providerReason(err)), ""
+		return hostObservation("unknown", providerReason(err)), samplerTags{}
 	}
 	if output == nil || aws.ToString(output.NextToken) != "" {
-		return hostObservation("unknown", "unexpected_record"), ""
+		return hostObservation("unknown", "unexpected_record"), samplerTags{}
 	}
 	count := 0
-	var state, stopCommand, stopRequested, usersTag, idleTag string
-	var usersTagCount int
+	var state, stopCommand, stopRequested, idleTag string
+	var sample samplerTags
+	var usersTagCount, worldTagCount int
 	var launched time.Time
 	for _, reservation := range output.Reservations {
 		for _, instance := range reservation.Instances {
 			count++
 			if aws.ToString(instance.InstanceId) != s.Config.InstanceID || instance.State == nil {
-				return hostObservation("unknown", "unexpected_record"), ""
+				return hostObservation("unknown", "unexpected_record"), samplerTags{}
 			}
 			state = string(instance.State.Name)
 			launched = aws.ToTime(instance.LaunchTime).UTC()
@@ -264,16 +296,19 @@ func (s *Service) host(ctx context.Context) (HostObservation, string) {
 					idleTag = aws.ToString(tag.Value)
 				case "foundry:users":
 					usersTagCount++
-					usersTag = aws.ToString(tag.Value)
+					sample.users = aws.ToString(tag.Value)
+				case "foundry:world":
+					worldTagCount++
+					sample.world = aws.ToString(tag.Value)
 				}
 			}
 		}
 	}
 	if count == 0 {
-		return hostObservation("not_found", "no_record"), ""
+		return hostObservation("not_found", "no_record"), samplerTags{}
 	}
 	if count != 1 {
-		return hostObservation("unknown", "unexpected_record"), ""
+		return hostObservation("unknown", "unexpected_record"), samplerTags{}
 	}
 	switch state {
 	case "pending", "running", "shutting-down", "terminated", "stopping", "stopped":
@@ -282,11 +317,14 @@ func (s *Service) host(ctx context.Context) (HostObservation, string) {
 		result.StopCommand, result.StopRequested = stopCommand, stopRequested
 		result.IdleSince = idleSince(idleTag, launched)
 		if state != "running" || usersTagCount != 1 {
-			usersTag = ""
+			sample.users = ""
 		}
-		return result, usersTag
+		if state != "running" || worldTagCount != 1 {
+			sample.world = ""
+		}
+		return result, sample
 	default:
-		return hostObservation("unknown", "unexpected_state"), ""
+		return hostObservation("unknown", "unexpected_state"), samplerTags{}
 	}
 }
 

@@ -47,6 +47,8 @@ STOP_REQUESTED_TAG = 'foundry:stop-requested'
 IDLE_SINCE_TAG = 'foundry:idle-since'
 # The tags the controller's role may write (infra/controller.tf).
 CONTROLLER_TAGS = {STOP_COMMAND_TAG, STOP_REQUESTED_TAG, IDLE_SINCE_TAG}
+# The tags the host's sampler writes (infra/host.tf).
+SAMPLER_TAGS = {'foundry:users', 'foundry:world'}
 HOST_STATES = {'pending': 0, 'running': 16, 'shutting-down': 32, 'terminated': 48,
                'stopping': 64, 'stopped': 80}
 AGENT_STATES = ('online', 'offline', 'absent')
@@ -155,8 +157,8 @@ class World:
         elif op == 'stop-command':
             self.change_stop_command(request)
         elif op == 'tag':
-            if request.get('key') not in CONTROLLER_TAGS | {'foundry:users'} or not request.get('value'):
-                raise ControlError('tag needs a stop, idle or user-count key and a value')
+            if request.get('key') not in CONTROLLER_TAGS | SAMPLER_TAGS or not request.get('value'):
+                raise ControlError('tag needs a stop, idle, user-count or world key and a value')
             self.tags[request['key']] = str(request['value'])
         elif op == 'idle-since':
             moment = utc_now() - datetime.timedelta(seconds=float(request['ago']))

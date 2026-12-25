@@ -195,7 +195,7 @@ instance_id=$(cloud-init query v1.instance_id)
 # systemd removes it after each run unless told to keep it; a reboot clears it.
 install_users_unit foundry-users.service <<SERVICE
 [Unit]
-Description=Report the Foundry connected-user count
+Description=Report the Foundry connected-user count and open world
 After=network-online.target time-sync.target
 
 [Service]
