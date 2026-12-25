@@ -3,6 +3,7 @@ package status
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -308,6 +309,73 @@ func TestObservedUsers(t *testing.T) {
 			}
 			if got := r.Host.Users; (got == nil) != (test.want == nil) || aws.ToUint64(got) != aws.ToUint64(test.want) {
 				t.Errorf("users=%d (present=%t), want %d (present=%t)", aws.ToUint64(got), got != nil, aws.ToUint64(test.want), test.want != nil)
+			}
+		})
+	}
+}
+
+// The world tag gives an ID only from a sample as fresh as the count must be.
+// The count reads the same whatever the world tag holds.
+func TestObservedWorld(t *testing.T) {
+	unix := func(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
+	stamp := unix(testNow)
+	fresh := stamp + ":test-world"
+	for _, test := range []struct {
+		name           string
+		tags           []string
+		launch, finish time.Time
+		want           string
+	}{
+		{"open", []string{fresh}, testLaunch, testNow, "test-world"},
+		{"at launch", []string{fresh}, testNow, testNow, "test-world"},
+		{"at limit", []string{fresh}, testLaunch, testNow.Add(30 * time.Second), "test-world"},
+		{"one character", []string{stamp + ":7"}, testLaunch, testNow, "7"},
+		{"longest", []string{stamp + ":" + strings.Repeat("a", 64)}, testLaunch, testNow, strings.Repeat("a", 64)},
+		{"named as the failed reading", []string{stamp + ":unknown"}, testLaunch, testNow, "unknown"},
+		{"no world open", []string{stamp + ":"}, testLaunch, testNow, ""},
+		{"failed reading", []string{"unknown"}, testLaunch, testNow, ""},
+		{"missing", nil, testLaunch, testNow, ""},
+		{"empty", []string{""}, testLaunch, testNow, ""},
+		{"expired by completion", []string{fresh}, testLaunch, testNow.Add(30*time.Second + time.Nanosecond), ""},
+		{"future", []string{fresh}, testLaunch, testNow.Add(-time.Second), ""},
+		{"previous launch", []string{fresh}, testNow.Add(time.Millisecond), testNow.Add(time.Second), ""},
+		{"no launch", []string{fresh}, time.Time{}, testNow, ""},
+		{"duplicate", []string{fresh, fresh}, testLaunch, testNow, ""},
+		{"no timestamp", []string{"test-world"}, testLaunch, testNow, ""},
+		{"signed timestamp", []string{"+" + fresh}, testLaunch, testNow, ""},
+		{"padded timestamp", []string{"0" + fresh}, testLaunch, testNow, ""},
+		{"overflow timestamp", []string{"9223372036854775808:test-world"}, testLaunch, testNow, ""},
+		{"uppercase", []string{stamp + ":Test-World"}, testLaunch, testNow, ""},
+		{"title", []string{stamp + ":A Test Campaign"}, testLaunch, testNow, ""},
+		{"leading hyphen", []string{stamp + ":-test"}, testLaunch, testNow, ""},
+		{"not ASCII", []string{stamp + ":café"}, testLaunch, testNow, ""},
+		{"too long", []string{stamp + ":" + strings.Repeat("a", 65)}, testLaunch, testNow, ""},
+		{"third field", []string{fresh + ":" + stamp}, testLaunch, testNow, ""},
+		{"second line", []string{fresh + "\n"}, testLaunch, testNow, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			observe := func(tags []string) HostObservation {
+				s := testService(t)
+				s.EC2 = ec2Func(func(context.Context, *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+					out := hostOutput("running")
+					host := &out.Reservations[0].Instances[0]
+					host.LaunchTime = aws.Time(test.launch)
+					host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:users"), Value: aws.String(stamp + ":2:" + stamp)})
+					for _, value := range tags {
+						host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:world"), Value: aws.String(value)})
+					}
+					return out, nil
+				})
+				s.Now = func() time.Time { return test.finish }
+				return s.Observe(t.Context()).Host
+			}
+			got, without := observe(test.tags), observe(nil)
+			if got.World != test.want {
+				t.Errorf("world %q, want %q", got.World, test.want)
+			}
+			got.World = ""
+			if !reflect.DeepEqual(got, without) {
+				t.Errorf("the world tag changed the rest of the host: %+v, want %+v", got, without)
 			}
 		})
 	}

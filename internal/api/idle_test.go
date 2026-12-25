@@ -635,6 +635,67 @@ func TestIdleStopAt(t *testing.T) {
 	}
 }
 
+// An idle check does, logs and answers the same whatever the world tag holds.
+// A tag that says no world is open gives no verdict either.
+func TestIdleChecksIgnoreTheWorldTag(t *testing.T) {
+	timer := func(f *awsHost, age time.Duration) {
+		f.clock = f.clock.Add(2 * time.Hour)
+		f.tags["foundry:idle-since"] = f.clock.Add(-age).Format(time.RFC3339)
+	}
+	for _, test := range []struct {
+		name    string
+		change  func(*awsHost)
+		verdict idleVerdict
+		stops   int
+	}{
+		{"idle", func(f *awsHost) { timer(f, 20*time.Minute) }, verdictIdle, 0},
+		{"idle for an hour", func(f *awsHost) { timer(f, time.Hour) }, verdictIdle, 1},
+		{"connected", func(f *awsHost) { timer(f, time.Hour); f.users = aws.Uint64(1) }, verdictBusy, 0},
+		{"count unreadable", func(f *awsHost) { timer(f, time.Hour); f.users = nil }, verdictUnreadable, 0},
+		{"setup screen", func(f *awsHost) { timer(f, time.Hour); f.users, f.page = nil, setupScreen }, verdictIdle, 1},
+	} {
+		type outcome struct {
+			stopAt string
+			lines  []map[string]any
+			stops  int
+			tags   map[string]string
+		}
+		run := func(world func(sampled string) string) outcome {
+			f := newAWSHost(t)
+			test.change(f)
+			if world != nil {
+				f.tags["foundry:world"] = world(strconv.FormatInt(f.clock.Unix(), 10))
+			}
+			stopAt := string(f.ask("/admin/server")["idle_stop_at"])
+			f.check(0)
+			lines := append(f.lines("idle_check"), f.lines("stop")...)
+			for _, line := range lines {
+				delete(line, "time")
+			}
+			delete(f.tags, "foundry:world")
+			delete(f.tags, "foundry:stop-requested")
+			return outcome{stopAt, lines, len(f.stops), f.tags}
+		}
+		want := run(nil)
+		if want.lines[0]["verdict"] != string(test.verdict) || want.stops != test.stops {
+			t.Fatalf("%s: without the tag: %+v", test.name, want)
+		}
+		for name, world := range map[string]func(string) string{
+			"world open":     func(sampled string) string { return sampled + ":test-world" },
+			"no world open":  func(sampled string) string { return sampled + ":" },
+			"failed reading": func(string) string { return "unknown" },
+			"stale":          func(string) string { return "1:test-world" },
+			"malformed":      func(sampled string) string { return sampled + ":0:A Test Campaign" },
+		} {
+			t.Run(test.name+", "+name, func(t *testing.T) {
+				if got := run(world); !reflect.DeepEqual(got, want) {
+					t.Errorf("got %+v, want %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
 // Both status routes answer the same fields with a last-busy time as without
 // one, and nothing repeats that time.
 func TestLastBusyIsNeverAnsweredOrLogged(t *testing.T) {

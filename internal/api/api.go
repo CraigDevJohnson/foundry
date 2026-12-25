@@ -157,12 +157,14 @@ type serverStatus struct {
 	Checks     checks `json:"checks"`
 }
 
-// checks are the raw observation states, without their reasons.
+// checks are the raw observation states, without their reasons. Only a status
+// read of a ready host sets World, and only the admin route sets Users.
 type checks struct {
 	Host    string  `json:"host"`
 	Agent   string  `json:"agent"`
 	Foundry string  `json:"foundry"`
 	Stop    string  `json:"stop"`
+	World   string  `json:"world,omitempty"`
 	Users   *uint64 `json:"users,omitempty"`
 }
 
@@ -201,6 +203,9 @@ func (h *Handler) readStatus(w http.ResponseWriter, r *http.Request, admin bool)
 	state := State(report)
 	h.logReport(r.Context(), report, state)
 	answer := h.answer(report, state)
+	if state == Ready {
+		answer.Checks.World = report.Host.World
+	}
 	if admin {
 		if state == Ready {
 			answer.Checks.Users = report.Host.Users
@@ -567,7 +572,7 @@ func (h *Handler) logReport(ctx context.Context, report status.Report, state str
 }
 
 // observed is what one observation saw, as log attributes. It leaves the
-// connected count out.
+// connected count and the open world out.
 func observed(report status.Report) []any {
 	attributes := []any{
 		"host", report.Host.State, "host_reason", report.Host.Reason,
