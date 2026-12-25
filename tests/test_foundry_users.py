@@ -17,6 +17,7 @@ INSTANCE = 'i-0123456789abcdef0'
 OK = b'HTTP/1.1 200 OK\r\n'
 EMPTY = b'{"active":true,"users":0}'
 BUSY = b'{"active":true,"users":2}'
+CLOSED = b'{"active":false,"users":0}'
 
 
 def chunked(body):
@@ -33,7 +34,7 @@ class UserSamplerTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
-    def invoke(self, reply, expected='unknown', *, args=(INSTANCE,), error=None, now=1700000000.5):
+    def invoke(self, reply, expected='unknown', *, world='unknown', args=(INSTANCE,), error=None, now=1700000000.5):
         out, err = io.StringIO(), io.StringIO()
         attempts, requests = [], []
         connect = socket.socket.connect
@@ -90,7 +91,8 @@ class UserSamplerTests(unittest.TestCase):
         aws.assert_called_once()
         command, = aws.call_args.args
         self.assertEqual(command, ['/usr/bin/aws', 'ec2', 'create-tags', '--region', 'us-west-2',
-                                   '--resources', args[0], '--tags', 'Key=foundry:users,Value=' + expected])
+                                   '--resources', args[0], '--tags', 'Key=foundry:users,Value=' + expected,
+                                   'Key=foundry:world,Value=' + world])
         for stream in ('stdin', 'stdout', 'stderr'):
             self.assertEqual(aws.call_args.kwargs[stream], subprocess.DEVNULL)
         self.assertEqual(aws.call_args.kwargs['timeout'], 5)
@@ -99,17 +101,41 @@ class UserSamplerTests(unittest.TestCase):
 
     def test_count_without_world_and_with_private_fields(self):
         self.invoke(OK + b'\r\n' + EMPTY, '1700000000:0')
-        self.invoke(OK + b'\r\n{\n\t"active":true,"users":1,"world":"private","players":["secret"]}\r\n',
-                    '1700000000:1:1700000000')
+        self.invoke(OK + b'\r\n{\n\t"active":true,"users":1,"world":"test-world","title":"private","players":["secret"]}\r\n',
+                    '1700000000:1:1700000000', world='1700000000:test-world')
         self.invoke(OK + b'\r\n{"active":true,"users":9007199254740991}', '1700000000:9007199254740991:1700000000',
                     args=('i-0123abcd',))
+
+    def test_open_world(self):
+        for world in ('test-world', 'a', '7', 'none', 'unknown', 'a' * 64):
+            with self.subTest(world=world):
+                self.invoke(OK + b'\r\n{"active":true,"users":0,"world":"' + world.encode() + b'"}', '1700000000:0',
+                            world='1700000000:' + world)
+        # The count and the ID don't depend on each other.
+        self.invoke(OK + b'\r\n{"active":true,"world":"test-world"}', world='1700000000:test-world')
+
+    def test_no_world_open(self):
+        for body in (CLOSED, b'{}', b'{"active":null,"world":null}', b'{"active":1,"users":1}',
+                     b'{"active":false,"users":0,"world":"test-world"}'):
+            with self.subTest(body=body):
+                self.invoke(OK + b'\r\n' + body, world='1700000000:')
+
+    def test_open_world_without_a_usable_id(self):
+        for world in (b'null', b'""', b'7', b'true', b'["test-world"]', b'{"id":"test-world"}', b'"Test-World"',
+                      b'"' + b'a' * 65 + b'"', b'"A Test Campaign"', b'"-test"', b'"test_world"', b'"test:world"',
+                      b'"test.world"', b'" test-world"', '"café"'.encode(), '"١"'.encode(),
+                      b'"test-world,Key=project"'):
+            with self.subTest(world=world):
+                self.invoke(OK + b'\r\n{"active":true,"users":0,"world":' + world + b'}', '1700000000:0')
+        # A control character makes the whole answer unreadable, the count too.
+        self.invoke(OK + b'\r\n{"active":true,"users":0,"world":"test-world\\n"}')
 
     def test_last_busy_time_outlives_the_visit(self):
         self.invoke(OK + b'\r\n' + EMPTY, '1700000000:0')
         self.invoke(OK + b'\r\n' + BUSY, '1700000010:2:1700000010', now=1700000010)
         self.invoke(OK + b'\r\n' + EMPTY, '1700000020:0:1700000010', now=1700000020)
         self.invoke(None, 'unknown:1700000010', now=1700000030)
-        self.invoke(OK + b'\r\n{"active":false,"users":0}', 'unknown:1700000010', now=1700000040)
+        self.invoke(OK + b'\r\n' + CLOSED, 'unknown:1700000010', world='1700000040:', now=1700000040)
         self.invoke(OK + b'\r\n' + BUSY, '1700000050:2:1700000050', now=1700000050)
         self.invoke(OK + b'\r\n' + EMPTY, '1700003650:0:1700000050', now=1700003650)
 
@@ -165,8 +191,7 @@ class UserSamplerTests(unittest.TestCase):
 
     def test_unreliable_readings_invalidate_the_tag(self):
         for body in (
-            b'[]', b'null', b'{}', b'{"active":true}', b'{"users":0}',
-            b'{"active":1,"users":1}', b'{"active":false,"users":0}',
+            b'[]', b'null', b'{"active":true}', b'{"active":false,"x":"\\u0000"}',
             b'{"active":true,"users":0,"users":1}', b'{"active":false,"active":true,"users":0}',
             b'{"active":true,"users":0,"extra":{"x":1,"\\u0078":2}}',
             b'{"active":true,"users":1,"extra":NaN}', b'{"active":true,"users":1,"x":"\xff"}',

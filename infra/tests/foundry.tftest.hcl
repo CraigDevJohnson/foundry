@@ -175,16 +175,16 @@ run "host_role_is_least_privilege" {
       s.resources == toset(["arn:aws:ec2:us-west-2:793680745829:instance/*"]) &&
       alltrue([
         for want in [
-          ["ArnEquals", "ec2:SourceInstanceARN", "arn:aws:ec2:us-west-2:793680745829:instance/&{ec2:InstanceID}"],
-          ["StringEquals", "aws:ResourceTag/project", "foundry"],
-          ["ForAllValues:StringEquals", "aws:TagKeys", "foundry:users"],
-          ["Null", "aws:TagKeys", "false"],
+          ["ArnEquals", "ec2:SourceInstanceARN", ["arn:aws:ec2:us-west-2:793680745829:instance/&{ec2:InstanceID}"]],
+          ["StringEquals", "aws:ResourceTag/project", ["foundry"]],
+          ["ForAllValues:StringEquals", "aws:TagKeys", ["foundry:users", "foundry:world"]],
+          ["Null", "aws:TagKeys", ["false"]],
           ] : anytrue([
-            for c in s.condition : c.test == want[0] && c.variable == want[1] && toset(c.values) == toset([want[2]])
+            for c in s.condition : c.test == want[0] && c.variable == want[1] && toset(c.values) == toset(want[2])
         ])
       ])
     ])
-    error_message = "The host may publish only the users tag on its own Foundry instance."
+    error_message = "The host may publish only the users and world tags on its own Foundry instance."
   }
 
   assert {
@@ -622,7 +622,7 @@ run "diagnose_only_reads_host_facts" {
   }
 }
 
-run "host_publishes_only_the_advisory_count" {
+run "host_installs_the_sampler" {
   command = plan
 
   assert {
@@ -1127,12 +1127,16 @@ run "two_failed_idle_checks_alert" {
 }
 
 # A tag the provider doesn't ignore is one the next apply removes.
-run "a_plan_never_removes_the_controllers_tags" {
+run "a_plan_never_removes_the_tags_written_at_run_time" {
   command = plan
 
   assert {
-    condition     = strcontains(file("providers.tf"), "keys = concat(local.controller_tag_keys, [local.users_tag])") && contains(local.controller_tag_keys, "foundry:idle-since")
-    error_message = "The provider must ignore every tag the controller writes on the host."
+    condition = (
+      strcontains(file("providers.tf"), "keys = concat(local.controller_tag_keys, local.sampler_tag_keys)") &&
+      contains(local.controller_tag_keys, "foundry:idle-since") &&
+      toset(local.sampler_tag_keys) == toset(["foundry:users", "foundry:world"])
+    )
+    error_message = "The provider must ignore every tag the controller and the host's sampler write on the host."
   }
 }
 

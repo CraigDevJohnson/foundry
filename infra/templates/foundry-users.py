@@ -89,19 +89,25 @@ def check_values(value):
         raise ValueError
 
 
-def connected_users():
+# The connected count and the open world's ID, each None when it can't tell.
+# The ID is empty when Foundry answered and has no world open.
+def users_and_world():
     try:
         data = json.loads(read_status(), object_pairs_hook=unique_object, parse_int=integer)
-        if not isinstance(data, dict) or data.get('active') is not True:
-            return None
         check_values(data)
-        users = data.get('users')
+        if not isinstance(data, dict):
+            return None, None
+        if data.get('active') is not True:
+            return None, ''
+        users, world = data.get('users'), data.get('world')
         if type(users) is not int or not 0 <= users <= MAX_USERS:
-            return None
-        return users
+            users = None
+        if not isinstance(world, str) or not re.fullmatch('[a-z0-9][a-z0-9-]{0,63}', world):
+            world = None
+        return users, world
     except Exception:
         # Transport and parser errors can include private response data.
-        return None
+        return None, None
 
 
 def remember(busy):
@@ -132,21 +138,24 @@ def remembered(timestamp):
 
 def sample():
     timestamp = int(time.time())
-    users = connected_users() if timestamp > 0 else None
+    users, world = users_and_world() if timestamp > 0 else (None, None)
     if users:
         remember(timestamp)
     busy = timestamp if users else remembered(timestamp)
     value = UNKNOWN if users is None else f'{timestamp}:{users}'
-    return value if busy is None else f'{value}:{busy}'
+    return {
+        'foundry:users': value if busy is None else f'{value}:{busy}',
+        'foundry:world': UNKNOWN if world is None else f'{timestamp}:{world}',
+    }
 
 
 def main():
     if len(sys.argv) != 2 or not re.fullmatch(r'i-(?:[0-9a-f]{8}|[0-9a-f]{17})', sys.argv[1]):
         return 2
-    value = sample()
+    tags = [f'Key={key},Value={value}' for key, value in sample().items()]
     subprocess.run(
         ['/usr/bin/aws', 'ec2', 'create-tags', '--region', 'us-west-2',
-         '--resources', sys.argv[1], '--tags', f'Key=foundry:users,Value={value}'],
+         '--resources', sys.argv[1], '--tags', *tags],
         # The unit's dynamic user has no passwd entry, and the AWS CLI stops at
         # import when it can't find a home directory.
         env={'PATH': os.defpath, 'HOME': '/nonexistent', 'AWS_MAX_ATTEMPTS': '1', 'AWS_PAGER': ''},
