@@ -51,7 +51,7 @@ Keep implementation details out of the map. Name only user paths, stable handles
 
 ## Features
 
-- [Host status](./host-status.md) covers `GET /server` on both entry points: every state, the checks, the join page probe, a missing host and the other routes.
+- [Host status](./host-status.md) covers `GET /server` on both entry points: every state, the checks, the open world, the join page probe, a missing host and the other routes.
 - [Start session](./start-session.md) covers `POST /server/start` on both entry points: the start, nothing to start, the refusals, a start that someone else made first, and who asked.
 - [End session](./end-session.md) covers `POST /server/stop` on both entry points: the confirmation, the stop command and its record, how the status follows it, the refusals, a missing host, and who asked.
 - [Idle stop](./idle-stop.md) covers the scheduled idle check: the timer, the stop it sends after 60 minutes, what ends the timer, a look that can't tell, and `idle_stop_at` in `GET /admin/server`.

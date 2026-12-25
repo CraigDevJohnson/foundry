@@ -1505,9 +1505,9 @@ def parser():
     stop_command.add_argument('--instance', type=some, action=Once, metavar='ID',
                               help='the instance Systems Manager says it ran on (default the stand-in host)')
     tag = actions.add_parser('tag', parents=[labelled],
-                             help='set a stop, idle or connected-user tag on the stand-in host')
+                             help='set a stop, idle, connected-user or open-world tag on the stand-in host')
     tag.add_argument('key', choices=['foundry:stop-command', 'foundry:stop-requested', IDLE_SINCE_TAG,
-                                     'foundry:users'])
+                                     'foundry:users', 'foundry:world'])
     tag.add_argument('value', type=some)
     idle = actions.add_parser('idle-since', parents=[labelled],
                               help='move the idle timer to this long ago, to stand in for time passing')
