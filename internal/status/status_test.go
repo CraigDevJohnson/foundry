@@ -314,8 +314,8 @@ func TestObservedUsers(t *testing.T) {
 	}
 }
 
-// The world tag gives an ID only from a sample as fresh as the count must be.
-// The count reads the same whatever the world tag holds.
+// The world tag gives an ID, or says that no world is open, only from a sample
+// as fresh as the count must be. The count reads the same whatever it holds.
 func TestObservedWorld(t *testing.T) {
 	unix := func(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
 	stamp := unix(testNow)
@@ -325,33 +325,44 @@ func TestObservedWorld(t *testing.T) {
 		tags           []string
 		launch, finish time.Time
 		want           string
+		none           bool
 	}{
-		{"open", []string{fresh}, testLaunch, testNow, "test-world"},
-		{"at launch", []string{fresh}, testNow, testNow, "test-world"},
-		{"at limit", []string{fresh}, testLaunch, testNow.Add(30 * time.Second), "test-world"},
-		{"one character", []string{stamp + ":7"}, testLaunch, testNow, "7"},
-		{"longest", []string{stamp + ":" + strings.Repeat("a", 64)}, testLaunch, testNow, strings.Repeat("a", 64)},
-		{"named as the failed reading", []string{stamp + ":unknown"}, testLaunch, testNow, "unknown"},
-		{"no world open", []string{stamp + ":"}, testLaunch, testNow, ""},
-		{"failed reading", []string{"unknown"}, testLaunch, testNow, ""},
-		{"missing", nil, testLaunch, testNow, ""},
-		{"empty", []string{""}, testLaunch, testNow, ""},
-		{"expired by completion", []string{fresh}, testLaunch, testNow.Add(30*time.Second + time.Nanosecond), ""},
-		{"future", []string{fresh}, testLaunch, testNow.Add(-time.Second), ""},
-		{"previous launch", []string{fresh}, testNow.Add(time.Millisecond), testNow.Add(time.Second), ""},
-		{"no launch", []string{fresh}, time.Time{}, testNow, ""},
-		{"duplicate", []string{fresh, fresh}, testLaunch, testNow, ""},
-		{"no timestamp", []string{"test-world"}, testLaunch, testNow, ""},
-		{"signed timestamp", []string{"+" + fresh}, testLaunch, testNow, ""},
-		{"padded timestamp", []string{"0" + fresh}, testLaunch, testNow, ""},
-		{"overflow timestamp", []string{"9223372036854775808:test-world"}, testLaunch, testNow, ""},
-		{"uppercase", []string{stamp + ":Test-World"}, testLaunch, testNow, ""},
-		{"title", []string{stamp + ":A Test Campaign"}, testLaunch, testNow, ""},
-		{"leading hyphen", []string{stamp + ":-test"}, testLaunch, testNow, ""},
-		{"not ASCII", []string{stamp + ":café"}, testLaunch, testNow, ""},
-		{"too long", []string{stamp + ":" + strings.Repeat("a", 65)}, testLaunch, testNow, ""},
-		{"third field", []string{fresh + ":" + stamp}, testLaunch, testNow, ""},
-		{"second line", []string{fresh + "\n"}, testLaunch, testNow, ""},
+		{"no world open", []string{stamp + ":"}, testLaunch, testNow, "", true},
+		{"no world open, at launch", []string{stamp + ":"}, testNow, testNow, "", true},
+		{"no world open, at limit", []string{stamp + ":"}, testLaunch, testNow.Add(30 * time.Second), "", true},
+		{"no world open, expired", []string{stamp + ":"}, testLaunch, testNow.Add(30*time.Second + time.Nanosecond), "", false},
+		{"no world open, future", []string{stamp + ":"}, testLaunch, testNow.Add(-time.Second), "", false},
+		{"no world open, previous launch", []string{stamp + ":"}, testNow.Add(time.Millisecond), testNow.Add(time.Second), "", false},
+		{"no world open, no launch", []string{stamp + ":"}, time.Time{}, testNow, "", false},
+		{"no world open, duplicate", []string{stamp + ":", stamp + ":"}, testLaunch, testNow, "", false},
+		{"no world open, second field", []string{stamp + "::"}, testLaunch, testNow, "", false},
+		{"no world open, second line", []string{stamp + ":\n"}, testLaunch, testNow, "", false},
+		{"no world open, no timestamp", []string{":"}, testLaunch, testNow, "", false},
+		{"open", []string{fresh}, testLaunch, testNow, "test-world", false},
+		{"at launch", []string{fresh}, testNow, testNow, "test-world", false},
+		{"at limit", []string{fresh}, testLaunch, testNow.Add(30 * time.Second), "test-world", false},
+		{"one character", []string{stamp + ":7"}, testLaunch, testNow, "7", false},
+		{"longest", []string{stamp + ":" + strings.Repeat("a", 64)}, testLaunch, testNow, strings.Repeat("a", 64), false},
+		{"named as the failed reading", []string{stamp + ":unknown"}, testLaunch, testNow, "unknown", false},
+		{"failed reading", []string{"unknown"}, testLaunch, testNow, "", false},
+		{"missing", nil, testLaunch, testNow, "", false},
+		{"empty", []string{""}, testLaunch, testNow, "", false},
+		{"expired by completion", []string{fresh}, testLaunch, testNow.Add(30*time.Second + time.Nanosecond), "", false},
+		{"future", []string{fresh}, testLaunch, testNow.Add(-time.Second), "", false},
+		{"previous launch", []string{fresh}, testNow.Add(time.Millisecond), testNow.Add(time.Second), "", false},
+		{"no launch", []string{fresh}, time.Time{}, testNow, "", false},
+		{"duplicate", []string{fresh, fresh}, testLaunch, testNow, "", false},
+		{"no timestamp", []string{"test-world"}, testLaunch, testNow, "", false},
+		{"signed timestamp", []string{"+" + fresh}, testLaunch, testNow, "", false},
+		{"padded timestamp", []string{"0" + fresh}, testLaunch, testNow, "", false},
+		{"overflow timestamp", []string{"9223372036854775808:test-world"}, testLaunch, testNow, "", false},
+		{"uppercase", []string{stamp + ":Test-World"}, testLaunch, testNow, "", false},
+		{"title", []string{stamp + ":A Test Campaign"}, testLaunch, testNow, "", false},
+		{"leading hyphen", []string{stamp + ":-test"}, testLaunch, testNow, "", false},
+		{"not ASCII", []string{stamp + ":café"}, testLaunch, testNow, "", false},
+		{"too long", []string{stamp + ":" + strings.Repeat("a", 65)}, testLaunch, testNow, "", false},
+		{"third field", []string{fresh + ":" + stamp}, testLaunch, testNow, "", false},
+		{"second line", []string{fresh + "\n"}, testLaunch, testNow, "", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			observe := func(tags []string) HostObservation {
@@ -370,10 +381,10 @@ func TestObservedWorld(t *testing.T) {
 				return s.Observe(t.Context()).Host
 			}
 			got, without := observe(test.tags), observe(nil)
-			if got.World != test.want {
-				t.Errorf("world %q, want %q", got.World, test.want)
+			if got.World != test.want || got.NoWorld != test.none {
+				t.Errorf("world %q, no world %t, want %q and %t", got.World, got.NoWorld, test.want, test.none)
 			}
-			got.World = ""
+			got.World, got.NoWorld = "", false
 			if !reflect.DeepEqual(got, without) {
 				t.Errorf("the world tag changed the rest of the host: %+v, want %+v", got, without)
 			}

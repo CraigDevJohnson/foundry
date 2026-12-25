@@ -211,8 +211,11 @@ controller look at the host once. After 60 minutes with nobody connected, the
 controller sends the same clean stop a Member would. [ADR 0009](adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)
 has the reasons, and the [status API](status-api.md#the-idle-check) every rule.
 
-- **Counts as idle:** zero connected users, no world open, Foundry on its
-  setup or license screen, or Foundry down while nginx answers.
+- **Counts as idle:** zero connected users, no world open, or a join page that
+  answers something other than 200, as when Foundry is down while nginx
+  answers. No world open comes from the host's
+  [`foundry:world` tag](#connected-users), because the join page answers 200
+  then.
 - **Starts the hour again:** somebody who connects, a check that can't tell, or
   a new start of the host. Somebody who came and went between two checks counts
   too, from when they left. The host looks every ten seconds, so it can miss a
@@ -255,15 +258,19 @@ aws ec2 create-tags --profile workloads-admin --resources i-05dfb9abbc1caac32 \
 ```
 
 **If `foundry-idle-check-failed` fires**, read the `reason` fields of the
-`idle_check` lines. A world that is open with no fresh count means the sampler
-on the host doesn't work ([Connected users](#connected-users)). An
+`idle_check` lines. A join page that answers with no fresh count means the
+sampler on the host doesn't work, or that no world is open and the host doesn't
+write the `foundry:world` tag yet ([Connected users](#connected-users)). An
 `access_denied` reason or a failed tag write points at the controller's role or
 the permissions boundary. Until it is fixed, stop the host yourself after play.
 
 To roll it out:
 
-1. Check that the count works on the host ([Connected users](#connected-users),
-   step 3). Without it, every check with a world open fails.
+1. Check that the count works on the host and that the host writes the
+   `foundry:world` tag ([Connected users](#connected-users), steps 1 to 3).
+   Without the count, every check with a world open fails. Without the tag,
+   every check with no world open fails, and the host never stops by itself
+   then.
 2. Have Craig apply [`infra/bootstrap`](../infra/README.md#the-deploy-role) by
    hand. The plan changes the `foundry-workload-boundary` policy and the deploy
    role's inline policy, and nothing else.
@@ -272,10 +279,16 @@ To roll it out:
    updates the text of the `foundry-stop-failed` rule.
 4. Test it once with nobody playing. Start the host, open the world, and leave
    with nobody connected. Foundry Admin shows a time within about five minutes,
-   and the host is `stopped` within about 75. Then repeat it with the world
-   closed, on Foundry's setup screen: no recorded observation says what `/join`
-   answers there. If the log says `unreadable`, the host won't stop on that
-   screen, and the alarm fires.
+   and the host is `stopped` within about 75.
+5. Repeat it with no world open. As the administrator, return to setup, and
+   read the [`foundry:world` tag](#connected-users). It must be a time and a
+   colon with no ID. That form says that Foundry's status answered `active` as
+   `false`, which nobody has read on this host yet. Foundry Admin then shows a
+   time within about five minutes. If the tag says `unknown`, the log says
+   `unreadable`, the host won't stop with no world open, and the alarm fires.
+   Then read Foundry's status on the host and record only its field names and
+   the types of their values, never the values
+   ([#106](https://github.com/CraigDevJohnson/foundry/issues/106)).
 
 ## DNS
 
@@ -445,7 +458,8 @@ damaged, the tag has no last time and the count works as before.
 
 An ID is 1 to 64 lowercase letters, digits and hyphens, and starts with a letter
 or a digit. Both [status routes](status-api.md#the-open-world) report it. The
-idle stop ignores this tag.
+[idle stop](#idle-stop) counts the form with no ID as idle, and ignores the
+other two.
 
 To enable this on an existing host, follow these steps in order.
 

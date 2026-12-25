@@ -62,9 +62,9 @@ URL, AWS role or command: those come only from the function's configuration.
   | --- | --- |
   | `stopped` | EC2 reports the host `stopped`. |
   | `starting` | EC2 reports `pending`. Or EC2 reports `running`, the join page has not answered 200 yet, and EC2 started the host less than 10 minutes ago. |
-  | `ready` | EC2 reports `running`, no stop is under way, and the join page answered 200. Nothing else is ever `ready`. |
+  | `ready` | EC2 reports `running`, no stop is under way, and the join page answered 200. Nothing else is ever `ready`. A host with no world open is `ready` too, because Foundry answers the join page with 200 then. |
   | `stopping` | EC2 reports `stopping` or `shutting-down`. Or EC2 reports `running` and a stop is under way: `checks.stop` is `in_progress`, or `succeeded` less than 15 minutes after the stop was sent, while the host powers off. |
-  | `unresponsive` | EC2 reports `running`, the join page does not answer 200, and EC2 started the host 10 minutes ago or more, or gave no start time. The host is on but Foundry is not answering players: no world is open, Foundry shows its license page after a rebuild, it crashed, or a stop shut it down but the host never powered off. |
+  | `unresponsive` | EC2 reports `running`, the join page does not answer 200, and EC2 started the host 10 minutes ago or more, or gave no start time. The host is on but Foundry is not answering players: Foundry shows its license page after a rebuild, it crashed, or a stop shut it down but the host never powered off. |
   | `unknown` | EC2's state could not be read: a timeout, access denied, a provider error or a record that does not match. Or EC2 reports `running` and the stop recorded on the host could not be read (`checks.stop` is `unknown`), or was not checked because EC2 gave no start time (`not_checked`), so a stop may be under way. It is never guessed. |
 
   The 10 minutes count from EC2's `LaunchTime`, which EC2 resets on every
@@ -279,7 +279,7 @@ The check observes the host once, as a stop does, and does at most one thing:
 | `off` | EC2 reports the host in any state but `running` | `none` |
 | `stopping` | A stop is under way, as for `state` `stopping` | `none` |
 | `busy` | The count is fresh and above zero | `clear_timer`, if one runs |
-| `idle` | The count is fresh and zero, or the join page gave a complete answer within the size limit with a status other than 200: no world is open, or Foundry is down behind nginx | `start_timer`, or `send_stop` once the timer is 60 minutes old |
+| `idle` | The count is fresh and zero, or the host's sample is fresh and found no world open, or the join page gave a complete answer within the size limit with a status other than 200, as when Foundry is down behind nginx | `start_timer`, or `send_stop` once the timer is 60 minutes old |
 | `unreadable` | Anything else: EC2 or the recorded stop can't be read, EC2 gave no start time, the join page doesn't answer, or a world is open with no fresh count | `clear_timer`, if one may run |
 
 The timer is the host's `foundry:idle-since` tag, in RFC 3339 UTC. An empty
@@ -295,7 +295,11 @@ count beside it is. The controller ignores a time that is malformed, from
 before EC2's `LaunchTime` or later than the observation, and still reads the
 count. The check never writes this time to the timer.
 
-The check ignores the `foundry:world` tag, even when it says no world is open.
+No world open comes from the host's
+[`foundry:world` tag](operations.md#connected-users), in its form without an
+ID. The join page can't show it: Foundry answers that page with 200 while no
+world is open. The tag counts as the count does, for 30 seconds and only from
+this start. The check ignores the tag's other forms.
 
 `send_stop` first writes the timer again with the time of this check, and sends
 nothing if that write fails. A stop that fails in any way, even one that was

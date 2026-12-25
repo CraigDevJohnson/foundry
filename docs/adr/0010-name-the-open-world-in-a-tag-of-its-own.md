@@ -57,13 +57,17 @@ holds it.
   ([operations](../operations.md#connected-users)).
 - A controller from before this change ignores the tag. A new controller leaves
   the field out for a host that doesn't write the tag yet.
-- The idle check ignores the tag. A later change can use the form for no open
-  world: on the live host the join page answered 200 with no world open, so the
-  check can't tell that from an open world whose count can't be read.
+- The idle check counts a fresh tag in the form for no open world as idle
+  ([#106](https://github.com/CraigDevJohnson/foundry/issues/106)). On the live
+  host the join page answered 200 with no world open, so without the tag the
+  check can't tell that from an open world whose count can't be read. It ignores
+  the other two forms.
 - Foundry does not document its status. The sampler takes only an `active` of
   `false` as no open world. A missing field or any other value is `unknown`, so
   an update that renamed the field can't make the tag say that the host is empty
-  while people play. What this host sends with no world open has not been read
-  yet. A change that stops the host on that form has to read it first.
+  while people play. The check then can't tell, as before #106, and the
+  `foundry-idle-check-failed` alarm fires. What this host sends with no world
+  open is read when the change is rolled out
+  ([operations](../operations.md#idle-stop)).
 - After a switch of worlds, the answer can name the earlier world for up to 30
   seconds.
