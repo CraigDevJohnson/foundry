@@ -82,6 +82,7 @@ type Observation struct {
 // Users is the latest fresh count from this launch, nil when unknown.
 // World is the open world's ID from an equally fresh sample, empty when there
 // is none or it is unknown.
+// NoWorld is whether an equally fresh sample found Foundry with no world open.
 // LastBusy is when the host last saw somebody connected in this launch, however
 // old the count is; it is zero when there is no such time.
 // IdleSince is the idle timer started in this launch, zero when there is none.
@@ -92,6 +93,7 @@ type HostObservation struct {
 	StopRequested string
 	Users         *uint64
 	World         string
+	NoWorld       bool
 	LastBusy      time.Time
 	IdleSince     time.Time
 }
@@ -173,7 +175,7 @@ func (s *Service) Observe(ctx context.Context) Report {
 	}
 	finished := s.now().UTC()
 	host.Users, host.LastBusy = connectedUsers(sample.users, host.LaunchTime, finished)
-	host.World = openWorld(sample.world, host.LaunchTime, finished)
+	host.World, host.NoWorld = openWorld(sample.world, host.LaunchTime, finished)
 	return Report{Host: host, SSM: ssmObservation, HTTPS: https, Stop: stop, ObservedAt: finished}
 }
 
@@ -210,22 +212,22 @@ func connectedUsers(tag string, launched, finished time.Time) (*uint64, time.Tim
 	return &users, lastBusy
 }
 
-// worldTagPattern is the sampler's other tag when it names a world: when it
-// sampled and the world's ID. It writes no ID while no world is open, and
-// "unknown" when it can't tell.
-var worldTagPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,18}):([a-z0-9][a-z0-9-]{0,63})$`)
+// worldTagPattern is the sampler's other tag when Foundry answered it: when it
+// sampled and the open world's ID, which is empty while no world is open. The
+// sampler writes "unknown" when it can't tell.
+var worldTagPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,18}):([a-z0-9][a-z0-9-]{0,63})?$`)
 
-// openWorld reads the sampler's tag into HostObservation's World.
-func openWorld(tag string, launched, finished time.Time) string {
+// openWorld reads the sampler's tag into HostObservation's World and NoWorld.
+func openWorld(tag string, launched, finished time.Time) (id string, none bool) {
 	fields := worldTagPattern.FindStringSubmatch(tag)
 	if fields == nil {
-		return ""
+		return "", false
 	}
 	sampled := sampledAt(fields[1], launched, finished)
 	if sampled.IsZero() || finished.Sub(sampled) > maxSampleAge {
-		return ""
+		return "", false
 	}
-	return fields[2]
+	return fields[2], fields[2] == ""
 }
 
 // sampledAt reads one of the sampler's times, in Unix seconds. It is zero for

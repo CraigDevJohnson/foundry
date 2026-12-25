@@ -44,16 +44,16 @@ func classifyIdle(report status.Report) idleVerdict {
 		return verdictBusy
 	case !stopsKnown(report) || report.Host.LaunchTime.IsZero():
 		return verdictUnreadable
-	case report.Host.Users != nil || noWorldOpen(report.HTTPS):
+	case report.Host.Users != nil || report.Host.NoWorld || noJoinPage(report.HTTPS):
 		return verdictIdle
 	}
 	return verdictUnreadable
 }
 
-// noWorldOpen says whether the join page gave a definite answer other than
-// 200. Foundry serves that page only for an open world, and redirects it to its
-// setup or license screen otherwise; nginx answers 502 while Foundry is down.
-func noWorldOpen(page status.HTTPSObservation) bool {
+// noJoinPage says whether the join page gave a definite answer other than 200,
+// so nobody can join: nginx answers 502 while Foundry is down. Foundry answers
+// 200 with no world open (#106), which only the host's sample can tell.
+func noJoinPage(page status.HTTPSObservation) bool {
 	return page.State == "unexpected_response" && page.Reason == "unexpected_status" && page.HTTPStatus != 0 && page.HTTPStatus != http.StatusOK
 }
 

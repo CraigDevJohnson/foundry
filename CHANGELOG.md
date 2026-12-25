@@ -6,6 +6,12 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- A host with no world open now [stops by itself](docs/operations.md#idle-stop)
+  after 60 minutes. Foundry answers its join page with 200 then, so the idle
+  check read such a host as one it couldn't tell about and never stopped it. It
+  now counts a fresh `foundry:world` tag that says no world is open. The host
+  has to write that tag first (refs #104), and until it does, stop such a host
+  by hand (refs #106).
 - [Status](docs/status-api.md#the-open-world) can name the open world by its ID,
   in `checks.world` on a `ready` host. The host publishes the ID in a second tag,
   `foundry:world`. Craig applies the host role's policy by hand, then runs the

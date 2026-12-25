@@ -61,7 +61,7 @@ func TestIdleVerdicts(t *testing.T) {
 	}{
 		{"nobody connected", "running", "none", zero, joinPage, verdictIdle},
 		{"nobody connected, page lost", "running", "none", zero, noAnswer, verdictIdle},
-		{"setup or license screen", "running", "none", nil, licenseScreen, verdictIdle},
+		{"license screen", "running", "none", nil, licenseScreen, verdictIdle},
 		{"Foundry down behind nginx", "running", "none", nil, foundryDown, verdictIdle},
 		{"after a failed stop", "running", "failed", nil, foundryDown, verdictIdle},
 		{"connected", "running", "none", one, joinPage, verdictBusy},
@@ -88,6 +88,27 @@ func TestIdleVerdicts(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			r := withStop(report(test.host, "online", "", hourAgo), test.stop, recently)
 			r.Host.Users, r.HTTPS = test.users, test.page
+			if got := classifyIdle(r); got != test.want {
+				t.Errorf("%s, want %s", got, test.want)
+			}
+		})
+	}
+	// The host's sample found no world open. It has no count then.
+	for _, test := range []struct {
+		name string
+		host string
+		stop string
+		page status.HTTPSObservation
+		want idleVerdict
+	}{
+		{"no world open", "running", "none", joinPage, verdictIdle},
+		{"no world open, page lost", "running", "none", noAnswer, verdictIdle},
+		{"no world open, stop unreadable", "running", "unknown", joinPage, verdictUnreadable},
+		{"no world open, stop sent", "running", "in_progress", joinPage, verdictStopping},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := withStop(report(test.host, "online", "", hourAgo), test.stop, recently)
+			r.Host.NoWorld, r.HTTPS = true, test.page
 			if got := classifyIdle(r); got != test.want {
 				t.Errorf("%s, want %s", got, test.want)
 			}

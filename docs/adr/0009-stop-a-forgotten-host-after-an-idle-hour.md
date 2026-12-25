@@ -32,7 +32,7 @@ does for a stop, and gives what it saw one verdict:
 | `off` | EC2 doesn't report the host `running` | Nothing |
 | `stopping` | A stop is under way | Nothing |
 | `busy` | A fresh count above zero | Ends the timer |
-| `idle` | A fresh count of zero, or the join page answers something other than 200 | Starts the timer. Sends the stop once the timer is 60 minutes old |
+| `idle` | A fresh count of zero, a fresh sample with no world open, or the join page answers something other than 200 | Starts the timer. Sends the stop once the timer is 60 minutes old |
 | `unreadable` | Anything else | Ends the timer. Never stops the host |
 
 The timer is one tag on the host, `foundry:idle-since`. Like the recorded
@@ -51,8 +51,16 @@ record on the host's tags, and the same `stop` log line, with the caller
 when. No other answer carries it.
 
 No world open counts as idle: Craig chose the same 60 minutes for it. The
-join page answers 200 only for an open world. It redirects to the setup or
-license screen otherwise, and nginx answers 502 while Foundry is down.
+join page can't show it. On the live host that page answered 200 with no world
+open, and said that no game was started
+([#106](https://github.com/CraigDevJohnson/foundry/issues/106)). So the check
+takes it from the host's sampler, which writes the `foundry:world` tag without
+an ID when Foundry's own status says that no world is open
+([ADR 0010](0010-name-the-open-world-in-a-tag-of-its-own.md)). Like the count,
+that sample counts for 30 seconds.
+
+A join page that answers something other than 200 counts as idle too. nginx
+answers 502 while Foundry is down, and nobody can join through a redirect.
 
 A check that can't tell counts as a failure, except while the host boots.
 Two in a row fire the `foundry-idle-check-failed` alarm, because a forgotten
