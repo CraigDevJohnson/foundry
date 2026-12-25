@@ -125,6 +125,7 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
   records why the public address has no port: nginx on the host, not
   Cloudflare's proxy or a load balancer, and what it changed.
 - [Stop a forgotten host after an idle hour](docs/adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)
+- [Name the open world in a tag of its own](docs/adr/0010-name-the-open-world-in-a-tag-of-its-own.md)
   records the one automatic stop and what counts as nobody using the host.
 - [Backend architecture](docs/adr/0003-serverless-management-backend.md) records
   the Go Lambda controller direction; its notes mark the parts later replaced
