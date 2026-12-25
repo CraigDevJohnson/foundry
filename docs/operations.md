@@ -259,8 +259,10 @@ aws ec2 create-tags --profile workloads-admin --resources i-05dfb9abbc1caac32 \
 
 **If `foundry-idle-check-failed` fires**, read the `reason` fields of the
 `idle_check` lines. A join page that answers with no fresh count means the
-sampler on the host doesn't work, or that no world is open and the host doesn't
-write the `foundry:world` tag yet ([Connected users](#connected-users)). An
+sampler on the host doesn't work, or that no world is open and the
+`foundry:world` tag doesn't say so: the host doesn't write the tag yet, or the
+tag says `unknown` because Foundry's status gave `active` as neither `true` nor
+`false` ([Connected users](#connected-users)). An
 `access_denied` reason or a failed tag write points at the controller's role or
 the permissions boundary. Until it is fixed, stop the host yourself after play.
 
