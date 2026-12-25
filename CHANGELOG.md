@@ -6,6 +6,10 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- [Status](docs/status-api.md#the-open-world) can name the open world by its ID,
+  in `checks.world` on a `ready` host. The host publishes the ID in a second tag,
+  `foundry:world`. Craig applies the host role's policy by hand, then runs the
+  Deploy, then Host control **proxy** with nobody playing (refs #104).
 - A visit between two idle checks, or play while the rule was off, now starts
   the [idle stop's](docs/operations.md#idle-stop) hour again. The host reports
   the last time it saw somebody connected. Run the Deploy first, then Host

@@ -43,6 +43,11 @@ _Avoid_: Player (when referring to management authority)
 A person using the hosted Foundry VTT application for tabletop play.
 Playing in a game does not grant permission to manage the host.
 
+**World ID**:
+The name of a world's folder in Foundry VTT, such as `test-world`. The host
+reports the open world's ID, and The Lobby maps it to a campaign name.
+_Avoid_: World title (which stays on the host), world name
+
 **Foundry VTT service**:
 The running Foundry VTT application on the host. Restarting this service is a
 separate operation from stopping and starting the host.
