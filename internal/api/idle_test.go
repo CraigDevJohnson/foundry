@@ -41,12 +41,12 @@ func oversize(code int) status.HTTPSObservation {
 }
 
 var (
-	joinPage     = page("responding", 200)
-	setupScreen  = page("unexpected_response", 302)
-	foundryDown  = page("unexpected_response", 502)
-	noAnswer     = page("unreachable", 0)
-	oversizePage = oversize(200)
-	cutOffPage   = page("unknown", 302)
+	joinPage      = page("responding", 200)
+	licenseScreen = page("unexpected_response", 302)
+	foundryDown   = page("unexpected_response", 502)
+	noAnswer      = page("unreachable", 0)
+	oversizePage  = oversize(200)
+	cutOffPage    = page("unknown", 302)
 )
 
 func TestIdleVerdicts(t *testing.T) {
@@ -61,11 +61,11 @@ func TestIdleVerdicts(t *testing.T) {
 	}{
 		{"nobody connected", "running", "none", zero, joinPage, verdictIdle},
 		{"nobody connected, page lost", "running", "none", zero, noAnswer, verdictIdle},
-		{"setup or license screen", "running", "none", nil, setupScreen, verdictIdle},
+		{"setup or license screen", "running", "none", nil, licenseScreen, verdictIdle},
 		{"Foundry down behind nginx", "running", "none", nil, foundryDown, verdictIdle},
 		{"after a failed stop", "running", "failed", nil, foundryDown, verdictIdle},
 		{"connected", "running", "none", one, joinPage, verdictBusy},
-		{"connected, page lost", "running", "none", one, setupScreen, verdictBusy},
+		{"connected, page lost", "running", "none", one, licenseScreen, verdictBusy},
 		{"connected, stop unreadable", "running", "unknown", one, joinPage, verdictBusy},
 		{"count missing", "running", "none", nil, joinPage, verdictUnreadable},
 		{"page unreachable", "running", "none", nil, noAnswer, verdictUnreadable},
@@ -94,7 +94,7 @@ func TestIdleVerdicts(t *testing.T) {
 		})
 	}
 	r := report("running", "online", "", time.Time{})
-	r.HTTPS = setupScreen
+	r.HTTPS = licenseScreen
 	if got := classifyIdle(r); got != verdictUnreadable {
 		t.Errorf("without a start time: %s", got)
 	}
@@ -138,10 +138,12 @@ type awsHost struct {
 	// had none. lastBusy is the last time it saw somebody, or zero.
 	users    *uint64
 	lastBusy time.Time
-	page     status.HTTPSObservation
-	stop     ssmtypes.CommandInvocationStatus
-	stops    []*ssm.SendCommandInput
-	started  time.Time
+	// noWorld is whether that sample found Foundry with no world open.
+	noWorld bool
+	page    status.HTTPSObservation
+	stop    ssmtypes.CommandInvocationStatus
+	stops   []*ssm.SendCommandInput
+	started time.Time
 
 	describeErr, sendErr, tagErr error
 
@@ -188,6 +190,9 @@ func (f *awsHost) DescribeInstances(context.Context, *ec2.DescribeInstancesInput
 		sample += fmt.Sprintf(":%d", f.lastBusy.Unix())
 	}
 	host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:users"), Value: aws.String(sample)})
+	if f.noWorld {
+		host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:world"), Value: aws.String(fmt.Sprintf("%d:", f.clock.Unix()))})
+	}
 	return out, nil
 }
 
@@ -302,16 +307,18 @@ func (f *awsHost) failedChecks() int {
 
 func TestIdleHostStopsOnceAfterAnHour(t *testing.T) {
 	for _, test := range []struct {
-		name  string
-		users *uint64
-		page  status.HTTPSObservation
+		name    string
+		users   *uint64
+		noWorld bool
+		page    status.HTTPSObservation
 	}{
-		{"nobody connected", aws.Uint64(0), joinPage},
-		{"no world open", nil, setupScreen},
+		{"nobody connected", aws.Uint64(0), false, joinPage},
+		{"no world open", nil, true, joinPage},
+		{"license screen", nil, false, licenseScreen},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newAWSHost(t)
-			f.users, f.page = test.users, test.page
+			f.users, f.noWorld, f.page = test.users, test.noWorld, test.page
 			f.check(0)
 			f.wantTimer(f.started)
 			f.checkFor(55 * time.Minute)
@@ -552,7 +559,7 @@ func TestATimerThatCannotBeWrittenIsAFailedCheck(t *testing.T) {
 
 func TestTheIdleCheckIsBounded(t *testing.T) {
 	idle := report("running", "online", "", hourAgo.Add(-time.Hour))
-	idle.HTTPS, idle.Host.IdleSince = setupScreen, hourAgo
+	idle.HTTPS, idle.Host.IdleSince = licenseScreen, hourAgo
 	change := &changer{}
 	h := &Handler{
 		Status: observeFunc(func(ctx context.Context) status.Report {
@@ -596,12 +603,13 @@ func TestIdleStopAt(t *testing.T) {
 		want   string
 	}{
 		{"idle", func(*awsHost) {}, "2026-12-24T03:20:00Z"},
-		{"no world open", func(f *awsHost) { f.users, f.page = nil, setupScreen }, "2026-12-24T03:20:00Z"},
+		{"no world open", func(f *awsHost) { f.users, f.noWorld = nil, true }, "2026-12-24T03:20:00Z"},
+		{"license screen", func(f *awsHost) { f.users, f.page = nil, licenseScreen }, "2026-12-24T03:20:00Z"},
 		{"count missing since the check", func(f *awsHost) { f.users = nil }, ""},
 		{"someone joined since the check", func(f *awsHost) { f.users = aws.Uint64(1) }, ""},
 		{"a visit since the timer started", func(f *awsHost) { f.lastBusy = f.clock.Add(-3 * time.Minute) }, "2026-12-24T03:27:00Z"},
 		{"a visit that ended with the world closed", func(f *awsHost) {
-			f.users, f.page, f.lastBusy = nil, setupScreen, f.clock.Add(-3*time.Minute)
+			f.users, f.noWorld, f.lastBusy = nil, true, f.clock.Add(-3*time.Minute)
 		}, "2026-12-24T03:27:00Z"},
 		{"a visit before the timer started", func(f *awsHost) { f.lastBusy = f.clock.Add(-15 * time.Minute) }, "2026-12-24T03:20:00Z"},
 		{"a visit after a failed stop", func(f *awsHost) {
@@ -635,9 +643,9 @@ func TestIdleStopAt(t *testing.T) {
 	}
 }
 
-// An idle check does, logs and answers the same whatever the world tag holds.
-// A tag that says no world is open gives no verdict either.
-func TestIdleChecksIgnoreTheWorldTag(t *testing.T) {
+// Only a fresh sample with no world open gives a verdict. An idle check does,
+// logs and answers the same whatever else the world tag holds.
+func TestOtherWorldTagsChangeNoIdleCheck(t *testing.T) {
 	timer := func(f *awsHost, age time.Duration) {
 		f.clock = f.clock.Add(2 * time.Hour)
 		f.tags["foundry:idle-since"] = f.clock.Add(-age).Format(time.RFC3339)
@@ -652,7 +660,7 @@ func TestIdleChecksIgnoreTheWorldTag(t *testing.T) {
 		{"idle for an hour", func(f *awsHost) { timer(f, time.Hour) }, verdictIdle, 1},
 		{"connected", func(f *awsHost) { timer(f, time.Hour); f.users = aws.Uint64(1) }, verdictBusy, 0},
 		{"count unreadable", func(f *awsHost) { timer(f, time.Hour); f.users = nil }, verdictUnreadable, 0},
-		{"setup screen", func(f *awsHost) { timer(f, time.Hour); f.users, f.page = nil, setupScreen }, verdictIdle, 1},
+		{"license screen", func(f *awsHost) { timer(f, time.Hour); f.users, f.page = nil, licenseScreen }, verdictIdle, 1},
 	} {
 		type outcome struct {
 			stopAt string
@@ -681,11 +689,11 @@ func TestIdleChecksIgnoreTheWorldTag(t *testing.T) {
 			t.Fatalf("%s: without the tag: %+v", test.name, want)
 		}
 		for name, world := range map[string]func(string) string{
-			"world open":     func(sampled string) string { return sampled + ":test-world" },
-			"no world open":  func(sampled string) string { return sampled + ":" },
-			"failed reading": func(string) string { return "unknown" },
-			"stale":          func(string) string { return "1:test-world" },
-			"malformed":      func(sampled string) string { return sampled + ":0:A Test Campaign" },
+			"world open":      func(sampled string) string { return sampled + ":test-world" },
+			"failed reading":  func(string) string { return "unknown" },
+			"stale":           func(string) string { return "1:test-world" },
+			"stale, no world": func(string) string { return "1:" },
+			"malformed":       func(sampled string) string { return sampled + ":0:A Test Campaign" },
 		} {
 			t.Run(test.name+", "+name, func(t *testing.T) {
 				if got := run(world); !reflect.DeepEqual(got, want) {
