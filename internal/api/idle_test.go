@@ -93,22 +93,25 @@ func TestIdleVerdicts(t *testing.T) {
 			}
 		})
 	}
-	// The host's sample found no world open. It has no count then.
+	// The host's sample found no world open. The sampler gives no count then,
+	// and a count above zero still wins if one ever comes with it.
 	for _, test := range []struct {
-		name string
-		host string
-		stop string
-		page status.HTTPSObservation
-		want idleVerdict
+		name  string
+		host  string
+		stop  string
+		users *uint64
+		page  status.HTTPSObservation
+		want  idleVerdict
 	}{
-		{"no world open", "running", "none", joinPage, verdictIdle},
-		{"no world open, page lost", "running", "none", noAnswer, verdictIdle},
-		{"no world open, stop unreadable", "running", "unknown", joinPage, verdictUnreadable},
-		{"no world open, stop sent", "running", "in_progress", joinPage, verdictStopping},
+		{"no world open", "running", "none", nil, joinPage, verdictIdle},
+		{"no world open, page lost", "running", "none", nil, noAnswer, verdictIdle},
+		{"no world open, stop unreadable", "running", "unknown", nil, joinPage, verdictUnreadable},
+		{"no world open, stop sent", "running", "in_progress", nil, joinPage, verdictStopping},
+		{"no world open, connected", "running", "none", one, joinPage, verdictBusy},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := withStop(report(test.host, "online", "", hourAgo), test.stop, recently)
-			r.Host.NoWorld, r.HTTPS = true, test.page
+			r.Host.Users, r.Host.NoWorld, r.HTTPS = test.users, true, test.page
 			if got := classifyIdle(r); got != test.want {
 				t.Errorf("%s, want %s", got, test.want)
 			}

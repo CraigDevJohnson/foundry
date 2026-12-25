@@ -149,10 +149,12 @@ last connected if that is later:
 ```
 
 It is present only when EC2 reports the host `running`, the idle timer is from
-this start, no stop is under way and this answer itself finds the host idle:
-its own count is fresh and zero, or no world is open. It is absent when the
-answer can't tell, as when a world is open with no fresh count or the recorded
-stop can't be read. The checks run
+this start, no stop is under way and this answer itself finds the host idle,
+by [the idle check's rule](#the-idle-check): its own count is fresh and zero,
+the host's sample is fresh and found no world open, or the join page answered
+something other than 200. It is absent when the answer can't tell, as when the
+join page answers 200 with no fresh count and no fresh sample of no open world,
+or the recorded stop can't be read. The checks run
 every five minutes, so the time appears up to five minutes after the last user
 left, and the stop follows it by up to five minutes. A time in the past means
 the next check sends the stop if it still finds the host idle.
@@ -280,7 +282,7 @@ The check observes the host once, as a stop does, and does at most one thing:
 | `stopping` | A stop is under way, as for `state` `stopping` | `none` |
 | `busy` | The count is fresh and above zero | `clear_timer`, if one runs |
 | `idle` | The count is fresh and zero, or the host's sample is fresh and found no world open, or the join page gave a complete answer within the size limit with a status other than 200, as when Foundry is down behind nginx | `start_timer`, or `send_stop` once the timer is 60 minutes old |
-| `unreadable` | Anything else: EC2 or the recorded stop can't be read, EC2 gave no start time, the join page doesn't answer, or a world is open with no fresh count | `clear_timer`, if one may run |
+| `unreadable` | Anything else: EC2 or the recorded stop can't be read, EC2 gave no start time, the join page doesn't answer, or the join page answers 200 with no fresh count and no fresh sample of no open world | `clear_timer`, if one may run |
 
 The timer is the host's `foundry:idle-since` tag, in RFC 3339 UTC. An empty
 value means no timer. A time from before EC2's `LaunchTime` doesn't count. When
