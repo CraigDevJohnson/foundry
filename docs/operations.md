@@ -440,8 +440,8 @@ damaged, the tag has no last time and the count works as before.
 | Value | Meaning |
 | --- | --- |
 | `<Unix seconds>:<id>` | Foundry answered, and the world with this ID is open. |
-| `<Unix seconds>:` | Foundry answered, and no world is open: `active` in its status is not `true`. |
-| `unknown` | The read failed or exceeded the same limits, or a world is open and its ID is missing or malformed. |
+| `<Unix seconds>:` | Foundry answered, and no world is open: `active` in its status is `false`. |
+| `unknown` | The read failed or exceeded the same limits, `active` is neither `true` nor `false`, or a world is open and its ID is missing or malformed. |
 
 An ID is 1 to 64 lowercase letters, digits and hyphens, and starts with a letter
 or a digit. Both [status routes](status-api.md#the-open-world) report it. The

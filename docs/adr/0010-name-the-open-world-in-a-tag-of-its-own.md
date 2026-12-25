@@ -60,9 +60,10 @@ holds it.
 - The idle check ignores the tag. A later change can use the form for no open
   world: on the live host the join page answered 200 with no world open, so the
   check can't tell that from an open world whose count can't be read.
-- Foundry does not document its status. The sampler takes any `active` that is
-  not `true` as no open world, so an update that renamed that field would make
-  the tag say so while people play. A change that stops the host on that form
-  has to rule this out first.
+- Foundry does not document its status. The sampler takes only an `active` of
+  `false` as no open world. A missing field or any other value is `unknown`, so
+  an update that renamed the field can't make the tag say that the host is empty
+  while people play. What this host sends with no world open has not been read
+  yet. A change that stops the host on that form has to read it first.
 - After a switch of worlds, the answer can name the earlier world for up to 30
   seconds.

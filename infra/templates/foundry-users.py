@@ -90,15 +90,17 @@ def check_values(value):
 
 
 # The connected count and the open world's ID, each None when it can't tell.
-# The ID is empty when Foundry answered and has no world open.
+# The ID is empty when Foundry answered that it has no world open.
 def users_and_world():
     try:
         data = json.loads(read_status(), object_pairs_hook=unique_object, parse_int=integer)
         check_values(data)
         if not isinstance(data, dict):
             return None, None
-        if data.get('active') is not True:
+        if data.get('active') is False:
             return None, ''
+        if data.get('active') is not True:
+            return None, None
         users, world = data.get('users'), data.get('world')
         if type(users) is not int or not 0 <= users <= MAX_USERS:
             users = None

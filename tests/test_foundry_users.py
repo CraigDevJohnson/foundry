@@ -115,10 +115,17 @@ class UserSamplerTests(unittest.TestCase):
         self.invoke(OK + b'\r\n{"active":true,"world":"test-world"}', world='1700000000:test-world')
 
     def test_no_world_open(self):
-        for body in (CLOSED, b'{}', b'{"active":null,"world":null}', b'{"active":1,"users":1}',
-                     b'{"active":false,"users":0,"world":"test-world"}'):
+        for body in (CLOSED, b'{"active":false}', b'{"active":false,"users":0,"world":"test-world"}'):
             with self.subTest(body=body):
                 self.invoke(OK + b'\r\n' + body, world='1700000000:')
+
+    def test_an_answer_that_does_not_say_whether_a_world_is_open(self):
+        # Only a plain false says no world is open. A later Foundry that renamed
+        # the field must not read as an empty host while people play.
+        for body in (b'{}', b'{"users":0}', b'{"active":null,"world":null}', b'{"active":1,"users":1}',
+                     b'{"active":0}', b'{"active":"false"}', b'{"running":true,"users":3,"world":"test-world"}'):
+            with self.subTest(body=body):
+                self.invoke(OK + b'\r\n' + body)
 
     def test_open_world_without_a_usable_id(self):
         for world in (b'null', b'""', b'7', b'true', b'["test-world"]', b'{"id":"test-world"}', b'"Test-World"',
