@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 
 	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
@@ -696,18 +697,18 @@ func TestLambdaServerUsers(t *testing.T) {
 	}
 }
 
-// Both status routes name the open world on a ready host. Nothing else in the
-// answer or the logs changes with the tag, and no log line holds the ID.
+// Both status routes distinguish an open world, setup and an unknown sample.
+// The tag changes nothing else in the answer or the logs.
 func TestLambdaServerWorld(t *testing.T) {
 	stamp := strconv.FormatInt(now.Unix(), 10)
 	stale := strconv.FormatInt(now.Add(-31*time.Second).Unix(), 10)
 	future := strconv.FormatInt(now.Add(time.Second).Unix(), 10)
 	beforeLaunch := strconv.FormatInt(hourAgo.Add(-time.Second).Unix(), 10)
-	read := func(t *testing.T, path, tag, page string) (answer map[string]any, logged string) {
+	read := func(t *testing.T, path, tag, page, users string) (answer map[string]any, logged string) {
 		observer := service(
 			ec2Func(func(context.Context) (*ec2.DescribeInstancesOutput, error) {
 				out := running(hourAgo)
-				out.Reservations[0].Instances[0].Tags = []ec2types.Tag{{Key: aws.String("foundry:users"), Value: aws.String(stamp + ":2")}}
+				out.Reservations[0].Instances[0].Tags = []ec2types.Tag{{Key: aws.String("foundry:users"), Value: aws.String(users)}}
 				if tag != "" {
 					out.Reservations[0].Instances[0].Tags = append(out.Reservations[0].Instances[0].Tags,
 						ec2types.Tag{Key: aws.String("foundry:world"), Value: aws.String(tag)})
@@ -731,22 +732,43 @@ func TestLambdaServerWorld(t *testing.T) {
 		}
 		return answer, logs.String()
 	}
+	busy, zero := stamp+":2", stamp+":0"
 	for _, path := range []string{"/server", "/admin/server"} {
-		for _, test := range []struct{ name, tag, page, world string }{
-			{"open", stamp + ":test-world", "responding", "test-world"},
-			{"unresponsive", stamp + ":test-world", "unreachable", ""},
-			{"no world open", stamp + ":", "responding", ""},
-			{"failed reading", "unknown", "responding", ""},
-			{"stale", stale + ":test-world", "responding", ""},
-			{"future", future + ":test-world", "responding", ""},
-			{"before launch", beforeLaunch + ":test-world", "responding", ""},
-			{"malformed", stamp + ":A Test Campaign", "responding", ""},
+		for _, test := range []struct {
+			name, tag, page, users, world string
+			noWorld                       bool
+		}{
+			{"open", stamp + ":test-world", "responding", busy, "test-world", false},
+			{"open and empty", stamp + ":test-world", "responding", zero, "test-world", false},
+			{"unresponsive", stamp + ":test-world", "unreachable", busy, "", false},
+			{"no world open", stamp + ":", "responding", "unknown", "", true},
+			{"no world and zero", stamp + ":", "responding", zero, "", true},
+			{"no world but connected", stamp + ":", "responding", busy, "", false},
+			{"no world and old count", stamp + ":", "responding", stale + ":2", "", true},
+			{"no world and no answer", stamp + ":", "unreachable", "unknown", "", false},
+			{"no sample and zero", "", "responding", zero, "", false},
+			{"failed reading", "unknown", "responding", "unknown", "", false},
+			{"stale", stale + ":test-world", "responding", busy, "", false},
+			{"stale setup", stale + ":", "responding", "unknown", "", false},
+			{"future", future + ":test-world", "responding", busy, "", false},
+			{"before launch", beforeLaunch + ":test-world", "responding", busy, "", false},
+			{"malformed", stamp + ":A Test Campaign", "responding", "unknown", "", false},
 		} {
 			t.Run(path+" "+test.name, func(t *testing.T) {
-				got, logged := read(t, path, test.tag, test.page)
-				want, _ := read(t, path, "", test.page)
+				got, logged := read(t, path, test.tag, test.page, test.users)
+				want, _ := read(t, path, "", test.page, test.users)
+				checks := want["checks"].(map[string]any)
+				if _, ok := checks["no_world"]; ok {
+					t.Fatal("no_world without a world sample")
+				}
 				if test.world != "" {
-					want["checks"].(map[string]any)["world"] = test.world
+					checks["world"] = test.world
+				}
+				if test.noWorld {
+					checks["no_world"] = true
+				}
+				if flag := got["checks"].(map[string]any)["no_world"]; flag != checks["no_world"] {
+					t.Fatalf("no_world = %v, want %v", flag, checks["no_world"])
 				}
 				if !reflect.DeepEqual(got, want) {
 					t.Errorf("got %v, want %v", got, want)
@@ -757,6 +779,34 @@ func TestLambdaServerWorld(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestNoWorldRespectsStopStatus(t *testing.T) {
+	for _, tc := range []struct {
+		stop    ssmtypes.CommandInvocationStatus
+		state   string
+		noWorld string
+	}{
+		{ssmtypes.CommandInvocationStatusInProgress, Stopping, ""},
+		{ssmtypes.CommandInvocationStatusSuccess, Stopping, ""},
+		{"Unheard-of", Unknown, ""},
+		{ssmtypes.CommandInvocationStatusFailed, Ready, "true"},
+	} {
+		f := newAWSHost(t)
+		f.clock = f.clock.Add(10 * time.Minute)
+		f.users, f.noWorld = nil, true
+		f.recordStop(tc.stop)
+		for _, path := range []string{"/server", "/admin/server"} {
+			got := f.ask(path)
+			var checks map[string]json.RawMessage
+			if err := json.Unmarshal(got["checks"], &checks); err != nil {
+				t.Fatal(err)
+			}
+			if string(got["state"]) != strconv.Quote(tc.state) || string(checks["no_world"]) != tc.noWorld {
+				t.Errorf("%s after %s: state %s, no_world %s", path, tc.stop, got["state"], checks["no_world"])
+			}
 		}
 	}
 }
