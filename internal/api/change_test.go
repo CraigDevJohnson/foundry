@@ -338,9 +338,15 @@ func TestStopNeedsTheConfirmation(t *testing.T) {
 }
 
 func TestUsersAndWorldDoNotChangeStartOrStop(t *testing.T) {
-	for _, users := range []uint64{0, 876543210123} {
+	zero, busy := uint64(0), uint64(876543210123)
+	for _, users := range []*uint64{&zero, &busy, nil} {
 		r := readyHost
-		r.Host.Users, r.Host.World = &users, "test-world"
+		r.Host.Users = users
+		if users == nil {
+			r.Host.NoWorld = true
+		} else {
+			r.Host.World = "test-world"
+		}
 		change := &changer{}
 		h, logs := changeServer(fixed(r), change)
 		start := post(h, "/server/start", "")

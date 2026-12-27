@@ -157,14 +157,15 @@ type serverStatus struct {
 	Checks     checks `json:"checks"`
 }
 
-// checks are the raw observation states, without their reasons. Only a status
-// read of a ready host sets World, and only the admin route sets Users.
+// Only a status read of a ready host sets World or NoWorld. Only the admin
+// route sets Users.
 type checks struct {
 	Host    string  `json:"host"`
 	Agent   string  `json:"agent"`
 	Foundry string  `json:"foundry"`
 	Stop    string  `json:"stop"`
 	World   string  `json:"world,omitempty"`
+	NoWorld bool    `json:"no_world,omitempty"`
 	Users   *uint64 `json:"users,omitempty"`
 }
 
@@ -205,6 +206,8 @@ func (h *Handler) readStatus(w http.ResponseWriter, r *http.Request, admin bool)
 	answer := h.answer(report, state)
 	if state == Ready {
 		answer.Checks.World = report.Host.World
+		// A fresh positive count wins over a conflicting sample, as in classifyIdle.
+		answer.Checks.NoWorld = report.Host.NoWorld && (report.Host.Users == nil || *report.Host.Users == 0)
 	}
 	if admin {
 		if state == Ready {
