@@ -8,8 +8,8 @@
 
 ## Checks
 
-- [ ] `task ci` passes (Go formatting, vet, race tests, the Lambda build and govulncheck).
-- [ ] If `infra/` changed: `tofu fmt -check -recursive infra`, and `validate` and `test` in `infra` and `infra/bootstrap`, pass.
+- [ ] `task ci` passes (Gitleaks, Go formatting, vet, race tests, the Lambda build and govulncheck).
+- [ ] If `infra/` changed: formatting, validation, tests, TFLint and Trivy pass for both OpenTofu roots.
 - [ ] If `host/`, `scripts/` or `tests/` changed: `python3 -m unittest discover -s tests -v` passes.
 - [ ] Docs match the change (README, `docs/`, `CONTEXT.md`, or a new ADR).
 

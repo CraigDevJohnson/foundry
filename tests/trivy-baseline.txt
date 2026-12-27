@@ -1,0 +1,8 @@
+controller.tf AWS-0017 aws_cloudwatch_log_group.controller["dev"]
+controller.tf AWS-0017 aws_cloudwatch_log_group.controller["prod"]
+controller.tf AWS-0066 aws_lambda_function.controller["dev"]
+controller.tf AWS-0066 aws_lambda_function.controller["prod"]
+host.tf AWS-0027 aws_ebs_volume.data
+network.tf AWS-0104 aws_vpc_security_group_egress_rule.all_ipv4
+state.tf AWS-0089 aws_s3_bucket.state
+state.tf AWS-0132 aws_s3_bucket_server_side_encryption_configuration.state

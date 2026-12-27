@@ -20,16 +20,49 @@ Virtual Tabletop game. Read the [README](README.md) and the
 
 ## Checks
 
-Run these before you push. CI runs the same ones.
+Run `task ci` before pushing. It starts with `task secrets`, which uses Go
+to run [the same Gitleaks version as CI](.gitleaks-version). Gitleaks scans
+working files, staged changes and history reachable from `HEAD`. The required
+Secret scan has full history even when your checkout is shallow.
 
 | What changed | Command |
 |---|---|
-| Go code (`cmd/`, `internal/`) | `task ci` (formatting, vet, race tests, the Lambda build and govulncheck) |
-| OpenTofu (`infra/`) | `tofu fmt -check -recursive infra`, then `init -backend=false -input=false -lockfile=readonly`, `validate` and `test` in `infra` and `infra/bootstrap` |
+| Go code (`cmd/`, `internal/`) | `task ci` for Gitleaks, formatting, vet, race tests, the Lambda build and govulncheck |
+| OpenTofu (`infra/`) | [Format, validate and test both roots](infra/README.md#commands), then run the [OpenTofu scans](#opentofu-scans) |
 | Host template, host and operator scripts, or tests (`host/`, `infra/templates/`, `scripts/`, `tests/`) | `python3 -m unittest discover -s tests -v` and the [rendered host checks](docs/host-contract.md#check-a-change-offline) |
-| Workflows (`.github/`) | The Security workflow runs Gitleaks, actionlint and zizmor |
+| Deploy script | `shellcheck scripts/deploy.sh` |
+| Workflows (`.github/`) | `actionlint`, `zizmor --offline --strict-collection --persona pedantic .github` and `python3 tests/check_secret_scan.py` |
 
 Use Go 1.27.5 or newer, [Task](https://taskfile.dev) 3.x and the [project-pinned OpenTofu CLI](infra/README.md#commands).
+
+## OpenTofu scans
+
+The required **OpenTofu checks** job runs TFLint 0.66.0 with the
+[AWS rules](.tflint.hcl) and Trivy 0.77.0 with its bundled checks. Run
+these from the repository root without AWS credentials.
+
+```sh
+tflint --init
+tflint --chdir=infra --config="$PWD/.tflint.hcl"
+tflint --chdir=infra/bootstrap --config="$PWD/.tflint.hcl"
+trivy config --misconfig-scanners terraform --skip-check-update --disable-telemetry infra
+```
+
+Trivy scans `infra/` recursively. CI checks that both roots appear in the
+report and compares each file, rule and resource with the
+[recorded findings](tests/trivy-baseline.txt). Remove a row when you fix
+its finding. Explain any addition in review. A matching rule on a different
+resource still fails the check.
+
+The initial report covers these choices in `infra/`. The bootstrap root
+has no recorded findings.
+
+- AWS-0017, AWS-0027 and AWS-0132 flag the lack of customer-managed keys
+  for controller logs, the encrypted data volume and the SSE-S3 state bucket.
+- AWS-0066 flags both controllers without X-Ray tracing. They use CloudWatch
+  logs and alarms. AWS-0089 flags the state bucket without access logging.
+- AWS-0104 flags outbound IPv4 access for package updates, Systems Manager,
+  S3 and certificate renewal. The host restricts inbound traffic to HTTP and HTTPS.
 
 ## Changes that reach AWS
 

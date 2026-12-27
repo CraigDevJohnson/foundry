@@ -33,12 +33,24 @@ tasks:
       - task: ci
 
   ci:
-    desc: Check formatting, vet, test, build the Lambda artifact and scan it
+    desc: Scan for secrets, check Go and scan the Lambda build
     cmds:
+      - task: secrets
       - task: fmt-check
       - task: vet
       - task: test
       - task: vuln
+
+  secrets:
+    desc: Scan working files, staged changes and local history with Gitleaks
+    vars:
+      GITLEAKS_VERSION:
+        sh: cat .gitleaks-version
+      GITLEAKS: '{{.GO}} run github.com/zricethezav/gitleaks/v8@v{{.GITLEAKS_VERSION}}'
+    cmds:
+      - '{{.GITLEAKS}} dir --redact --no-banner --verbose .'
+      - '{{.GITLEAKS}} git --staged --redact --no-banner --verbose .'
+      - '{{.GITLEAKS}} git --redact --no-banner --verbose --log-opts="--full-history -m HEAD" .'
 
   fmt:
     desc: Format Go sources

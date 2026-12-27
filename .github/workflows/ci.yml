@@ -40,6 +40,8 @@ jobs:
         run: go install github.com/go-task/task/v3/cmd/task@v3.54.0
       - name: Check code and Lambda artifact
         run: task ci
+      - name: Verify task ci rejects and redacts synthetic secrets
+        run: python3 tests/check_secret_scan.py
       - name: Verify module manifests are unchanged
         run: git diff --exit-code -- go.mod go.sum
 
@@ -71,3 +73,35 @@ jobs:
         run: tofu -chdir=infra/bootstrap validate
       - name: Test the deploy role's permissions and policy sizes offline
         run: tofu -chdir=infra/bootstrap test
+      - name: Install TFLint and Trivy
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/infra-scanners"
+          cd "$RUNNER_TEMP/infra-scanners"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output tflint.zip \
+            https://github.com/terraform-linters/tflint/releases/download/v0.66.0/tflint_linux_amd64.zip
+          echo '22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e  tflint.zip' | sha256sum --check --strict
+          unzip -q tflint.zip tflint
+          curl --fail --silent --show-error --location --retry 3 \
+            --output trivy.tar.gz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz' | sha256sum --check --strict
+          tar -xzf trivy.tar.gz trivy
+          echo "$RUNNER_TEMP/infra-scanners" >> "$GITHUB_PATH"
+      - name: TFLint with AWS rules
+        run: |
+          tflint --init
+          tflint --chdir=infra --config="$PWD/.tflint.hcl"
+          tflint --chdir=infra/bootstrap --config="$PWD/.tflint.hcl"
+      - name: Report Trivy configuration findings for both roots
+        run: |
+          trivy config --misconfig-scanners terraform --skip-check-update --disable-telemetry \
+            --quiet --exit-code 0 --format json --output "$RUNNER_TEMP/trivy.json" infra
+          jq -e '.Results | map(select(.Type == "terraform").Target) |
+            (index(".") and index("bootstrap")) or error("Trivy missed an OpenTofu root")' "$RUNNER_TEMP/trivy.json"
+          jq -r '.Results[] | .Target as $file | .Misconfigurations[]? |
+            [$file, .ID, .CauseMetadata.Resource] | join(" ")' "$RUNNER_TEMP/trivy.json" |
+            LC_ALL=C sort | tee "$RUNNER_TEMP/trivy.txt"
+      - name: Check Trivy findings against the documented baseline
+        run: diff -u tests/trivy-baseline.txt "$RUNNER_TEMP/trivy.txt"

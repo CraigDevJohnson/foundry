@@ -13,8 +13,8 @@ changes land.
 
 ## Commands
 
-- Go: `task ci` (formatting, vet, race tests, the Lambda build, govulncheck); `task fmt` formats.
-- OpenTofu: select the [pinned CLI](infra/README.md#commands), then run `tofu fmt -check -recursive infra`, then `tofu -chdir=infra init -backend=false -input=false -lockfile=readonly`, `validate` and `test`; the same three in `infra/bootstrap`.
+- Before pushing, run `task ci` for Gitleaks, Go formatting, vet, race tests, the Lambda build and govulncheck. `task secrets` runs Gitleaks alone. `task fmt` formats Go.
+- OpenTofu: select the [pinned CLI](infra/README.md#commands), then run `tofu fmt -check -recursive infra`, then `tofu -chdir=infra init -backend=false -input=false -lockfile=readonly`, `validate` and `test`; the same three in `infra/bootstrap`. Run the [TFLint and Trivy checks](CONTRIBUTING.md#opentofu-scans).
 - Host and operator scripts: `python3 -m unittest discover -s tests -v`. For the rendered service, timer and scripts, follow [Host contract](docs/host-contract.md#check-a-change-offline).
 - The controller on your computer: `task run` (needs AWS read credentials).
 

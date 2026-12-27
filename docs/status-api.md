@@ -475,7 +475,7 @@ controller directly, as above.
 
 ## Build and checks
 
-`task ci` checks formatting, vets, runs the tests with the race detector,
+`task ci` scans for secrets, checks formatting, runs vet and the race tests,
 builds the Lambda artifact and scans it with govulncheck. The tests use fake
 providers and local test servers, never AWS. `task build` writes
 `dist/bootstrap` and `dist/bootstrap.zip`: one static Linux ARM64 executable

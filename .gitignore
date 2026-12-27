@@ -3,6 +3,14 @@
 .env.*
 !.env.example
 !.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+.ssh/
+.aws/
 __pycache__/
 *.pyc
 /dist/
@@ -12,6 +20,9 @@ __pycache__/
 
 # OpenTofu
 .terraform/
+*.tfvars
+*.tfvars.json
+!/infra/deploy.tfvars
 *.tfstate
 *.tfstate.*
 *.plan
