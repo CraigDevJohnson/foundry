@@ -669,11 +669,11 @@ def self_check(run):
     window = Window(run)
     lines, failures = [], []
     for via in ('listener', 'lambda'):
-        status, _, body = ask(run, via, 'GET', '/server')
-        lines.append('%s: GET /server -> %d %s' % (via, status, body.strip()))
-        if status != 200 or answer_of(body).get('state') != 'ready':
-            failures.append('through the %s, GET /server answered %d %s, not state ready' % (via, status,
-                                                                                               body.strip()))
+        status, _, content = ask(run, via, 'GET', '/server')
+        shown = clip_text(body_text(content).strip())
+        lines.append('%s: GET /server -> %d %s' % (via, status, shown))
+        if status != 200 or answer_of(content).get('state') != 'ready':
+            failures.append('through the %s, GET /server answered %d %s, not state ready' % (via, status, shown))
     lines += window.lines()
     run.control('POST', '/world', {'op': 'reset'})
     mark_reset(run)
@@ -837,16 +837,16 @@ def command_doctor(arguments):
                 status_code, _, _ = reads.ask('listener', 'GET', '/healthz')
                 check('local port answers', status_code == 204,
                       'GET %s/healthz -> %d' % (run.record['url'], status_code))
-                status_code, _, body = reads.ask('listener', 'GET', '/server')
+                status_code, _, content = reads.ask('listener', 'GET', '/server')
                 expected = 404 if world['host'] in ('absent', 'terminated') else 200
-                observed = (answer_of(body).get('checks') or {}).get('host')
+                observed = (answer_of(content).get('checks') or {}).get('host')
                 after = run.control('GET', '/state')
                 faulted = 'DescribeInstances' in world['faults']
                 check('controller reads the stand-in host',
                       after['calls'] > before['calls'] and (faulted or (
                           status_code == expected and (expected == 404 or observed == world['host']))),
                       'stand-in host %s, GET /server -> %d%s, %d AWS calls reached the stand-in'
-                      % (world['host'], status_code, ' checks.host %s' % observed if observed else '',
+                      % (world['host'], status_code, ' checks.host %s' % safe_field(observed) if observed else '',
                          after['calls'] - before['calls']))
                 status_code, _, _ = reads.ask('lambda', 'GET', '/healthz')
                 check('controller on Lambda answers', status_code == 204, 'GET /healthz -> %d' % status_code)
@@ -934,7 +934,7 @@ def request_headers(arguments):
 
 
 def ask(run, via, method, path, headers=(), body=None, caller='site', member=None):
-    """One request to the controller: (status, headers, body text)."""
+    """One request to the controller: (status, headers, body bytes)."""
     if via == 'listener':
         return ask_listener(run, method, path, list(headers), body)
     return ask_lambda(run, method, path, list(headers), body, caller, member)
@@ -956,7 +956,7 @@ def ask_listener(run, method, path, headers, body):
             connection.putheader(name, value)
         connection.endheaders(data)
         response = connection.getresponse()
-        return response.status, response.getheaders(), body_text(response.read())
+        return response.status, response.getheaders(), response.read()
     except OSError as error:
         raise Failure('The controller on %s did not answer (%s). Run: control-foundry doctor'
                       % (run.record['url'], error))
@@ -1003,9 +1003,21 @@ def body_text(content):
     return text
 
 
+def clip_text(text):
+    if len(text) > SHOWN_CHARACTERS:
+        return '%s... (%d characters in all)' % (text[:SHOWN_CHARACTERS], len(text))
+    return text
+
+
+def safe_field(value):
+    if value is None:
+        return None
+    return clip_text(body_text(str(value).encode()))
+
+
 def ask_lambda(run, method, path, headers, body, caller, member):
     status, answered, content, _ = lambda_answer(run, method, path, headers, body, caller, member)
-    return status, answered, body_text(content)
+    return status, answered, content
 
 
 def lambda_answer(run, method, path, headers, body, caller, member):
@@ -1028,14 +1040,14 @@ def invoke_function(run, event):
     """Hand the function one event: the text it answered."""
     answer = run.control('POST', '/invoke', {'event': event}, timeout=40)['result']
     if answer['kind'] != 'response':
-        raise Failure('The function failed instead of answering: ' + answer['body'])
+        raise Failure('The function failed instead of answering: ' + clip_text(body_text(answer['body'].encode())))
     return answer['body']
 
 
-def answer_of(text):
+def answer_of(content):
     """The JSON object in an answer's body, or an empty one."""
     try:
-        answer = json.loads(text)
+        answer = json.loads(content)
     except ValueError:
         return {}
     return answer if isinstance(answer, dict) else {}
@@ -1048,10 +1060,7 @@ def exchange_lines(method, path, headers, body, status, answered, text):
     lines.append('< HTTP %d' % status)
     lines += ['< %s: %s' % header for header in answered if header[0].lower() != 'date']
     if text:
-        shown = text.strip()
-        if len(shown) > SHOWN_CHARACTERS:
-            shown = '%s... (%d characters in all)' % (shown[:SHOWN_CHARACTERS], len(shown))
-        lines += ['<', '< ' + shown]
+        lines += ['<', '< ' + clip_text(text.strip())]
     return lines
 
 
@@ -1110,11 +1119,11 @@ def portrait_results(run, wanted, content, encoded):
     return results
 
 
-def exchange_results(arguments, status, answered, text, window, took):
+def exchange_results(arguments, status, answered, content, window, took):
     """Each --expect-... of a request or an invoke as (what, passed, saw). They
     check this one exchange: the answer, and what the controller did for it."""
     results = []
-    answer = answer_of(text)
+    answer = answer_of(content)
     if arguments.expect_status is not None:
         results.append(('the answer is HTTP %d' % arguments.expect_status, status == arguments.expect_status,
                         'HTTP %d' % status))
@@ -1123,23 +1132,25 @@ def exchange_results(arguments, status, answered, text, window, took):
         results.append(('the answer took %g to %g seconds' % (low, high), low <= took <= high, '%.1f' % took))
     if arguments.expect_code is not None:
         results.append(('the answer\'s code is %s' % arguments.expect_code,
-                        answer.get('code') == arguments.expect_code, answer.get('code')))
+                        answer.get('code') == arguments.expect_code, safe_field(answer.get('code'))))
     if arguments.expect_state is not None:
         results.append(('the answer\'s state is %s' % arguments.expect_state,
-                        answer.get('state') == arguments.expect_state, answer.get('state')))
+                        answer.get('state') == arguments.expect_state, safe_field(answer.get('state'))))
     for key, value in sorted((arguments.expect_checks or {}).items()):
         saw = (answer.get('checks') or {}).get(key)
-        results.append(('the answer\'s checks.%s is %s' % (key, value), saw == value, saw))
+        results.append(('the answer\'s checks.%s is %s' % (key, value), saw == value, safe_field(saw)))
     for needle in arguments.expect_body or []:
-        results.append(('the answer\'s body has %r' % needle, needle in text,
-                        'it' if needle in text else 'no such text'))
+        found = needle.encode() in content
+        results.append(('the answer\'s body has %r' % needle, found,
+                        'it' if found else 'no such text'))
     for needle in arguments.expect_absent or []:
-        results.append(('the answer\'s body does not have %r' % needle, needle not in text,
-                        'it in the body' if needle in text else 'no such text'))
+        found = needle.encode() in content
+        results.append(('the answer\'s body does not have %r' % needle, not found,
+                        'it in the body' if found else 'no such text'))
     for name, value in arguments.expect_header or []:
         seen = [found for key, found in answered if key.lower() == name.lower()]
         results.append(('the answer carries %s: %s' % (name, value), value in seen,
-                        ', '.join(seen) or 'no such header'))
+                        ', '.join(safe_field(found) for found in seen) or 'no such header'))
     return results + effect_results(arguments, window)
 
 
@@ -1186,11 +1197,11 @@ def command_request(arguments):
     headers, body = request_headers(arguments)
     window = Window(run)
     began = time.monotonic()
-    status, answered, text = ask_listener(run, arguments.method, arguments.path, headers, body)
+    status, answered, content = ask_listener(run, arguments.method, arguments.path, headers, body)
     took = time.monotonic() - began
-    lines = exchange_lines(arguments.method, arguments.path, headers, body, status, answered, text)
+    lines = exchange_lines(arguments.method, arguments.path, headers, body, status, answered, body_text(content))
     lines += window.lines()
-    verdict, checked = verdict_lines(exchange_results(arguments, status, answered, text, window, took))
+    verdict, checked = verdict_lines(exchange_results(arguments, status, answered, content, window, took))
     run.step('request', arguments.label, '%s %s on the local port -> %d' % (arguments.method, arguments.path, status),
              checked + lines, verdict)
     return 1 if verdict == 'FAIL' else 0
@@ -1203,15 +1214,14 @@ def command_invoke(arguments):
     began = time.monotonic()
     status, answered, content, encoded = lambda_answer(run, arguments.method, arguments.path, headers, body,
                                                        arguments.caller, arguments.member)
-    text = body_text(content)
     took = time.monotonic() - began
     shown = list(headers)
     if arguments.member is not None:
         shown.append(('X-Lobby-Member', arguments.member))
     lines = ['caller AWS verified: %s' % (CALLERS.get(arguments.caller, arguments.caller) or 'none (unsigned)')]
-    lines += exchange_lines(arguments.method, arguments.path, shown, body, status, answered, text)
+    lines += exchange_lines(arguments.method, arguments.path, shown, body, status, answered, body_text(content))
     lines += window.lines(settle='lambda')
-    results = exchange_results(arguments, status, answered, text, window, took)
+    results = exchange_results(arguments, status, answered, content, window, took)
     if arguments.expect_portrait:
         results += portrait_results(run, arguments.expect_portrait, content, encoded)
     verdict, checked = verdict_lines(results)
@@ -1225,7 +1235,8 @@ def command_idle_check(arguments):
     window = Window(run)
     answer = invoke_function(run, IDLE_CHECK_EVENT)
     # The function logs the check before it answers, and writes no request line to wait for.
-    lines = ['event: ' + json.dumps(IDLE_CHECK_EVENT), 'the function answered: ' + answer] + window.lines(settle=None)
+    lines = ['event: ' + json.dumps(IDLE_CHECK_EVENT),
+             'the function answered: ' + clip_text(body_text(answer.encode()))] + window.lines(settle=None)
     verdict, checked = verdict_lines(effect_results(arguments, window))
     run.step('idle-check', arguments.label, 'the scheduled idle check on Lambda', checked + lines, verdict)
     return 1 if verdict == 'FAIL' else 0
@@ -1282,18 +1293,20 @@ def command_expect(arguments):
         # This read is control-foundry's own: it sets off no waiting world
         # change, and --calls, --log and --never-logged below leave it out.
         with OwnReads(run) as reads:
-            status, answered, text = reads.ask(arguments.via, 'GET', '/server')
-        answer = answer_of(text)
+            status, answered, content = reads.ask(arguments.via, 'GET', '/server')
+        text = body_text(content)
+        answer = answer_of(content)
         if arguments.state is not None:
             result('state is %s' % arguments.state, status == 200 and answer.get('state') == arguments.state,
-                   answer.get('state') if status == 200 else 'HTTP %d %s' % (status, text.strip()))
+                   safe_field(answer.get('state')) if status == 200 else 'HTTP %d %s' % (status,
+                                                                                         clip_text(text.strip())))
         for key, value in sorted(wanted_checks.items()):
             saw = (answer.get('checks') or {}).get(key)
-            result('checks.%s is %s' % (key, value), saw == value, saw)
+            result('checks.%s is %s' % (key, value), saw == value, safe_field(saw))
         if arguments.status is not None:
             result('GET /server answers %d' % arguments.status, status == arguments.status, status)
         if arguments.code is not None:
-            result('code is %s' % arguments.code, answer.get('code') == arguments.code, answer.get('code'))
+            result('code is %s' % arguments.code, answer.get('code') == arguments.code, safe_field(answer.get('code')))
     state = run.control('GET', '/state')
     world = state['world']
     if arguments.calls is not None:
