@@ -56,8 +56,8 @@ These are the Start session and End session actions in
 recovery point is the last scheduled snapshot, and the next one holds the
 finished session (Craig's choice, 2026-10-16, [#7](https://github.com/CraigDevJohnson/foundry/issues/7)).
 
-In The Lobby, use `/foundry` for status and the join link. Only Foundry Admin
-at `/foundry/admin` offers **Start Foundry** and **Stop Foundry**. See
+In The Lobby, use `/foundry` for status and the join link. Members with
+`foundry-admin` also see **Start Foundry** and **Stop Foundry** there. See
 [who has access](../CONTEXT.md#operator) and
 [how the controller handles these requests](#the-lobbys-controller).
 

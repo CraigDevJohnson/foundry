@@ -10,9 +10,9 @@ application and the AWS EC2 instance that runs it.
 Craig operates the installation for up to five concurrent users. In The Lobby,
 [Foundry](https://craigdevjohnson.com/foundry) shows players the host's status
 and hides the join link when the [status](docs/status-api.md#the-open-world)
-confirms that no game is open. Only [Foundry Admin](https://craigdevjohnson.com/foundry/admin)
-offers **Start Foundry** and **Stop Foundry**. See
-[who can use each page](CONTEXT.md#operator).
+confirms that no game is open. Members with
+[admin access](CONTEXT.md#operator) also see **Start Foundry** and
+**Stop Foundry** on the same status card.
 The [admin status API](docs/status-api.md#get-adminserver) can report a
 recent connection count. Always confirm nobody is playing before stopping.
 A host that somebody forgot [stops by itself](docs/operations.md#idle-stop)

@@ -35,7 +35,7 @@ Craig manages the hosted installation and its host.
 The Lobby checks each Member's grants before calling the controller.
 Members with `foundry` or `foundry-admin` can see the host's status and
 the join link on `/foundry`. Only Members with `foundry-admin` can start
-or stop the host through Foundry Admin (`/foundry/admin`).
+or stop the host on that same status card.
 The controller does not check Member grants.
 _Avoid_: Player (when referring to management authority)
 

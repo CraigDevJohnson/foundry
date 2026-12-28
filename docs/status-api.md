@@ -24,8 +24,8 @@ that environment's site role, `site-<env>-server`. The site signs each request
 an unsigned request gets `403` from AWS and never reaches the controller.
 
 The Lobby signs Members in and checks [their grants](../CONTEXT.md#operator)
-before calling the controller. The player page (`/foundry`) and Foundry Admin
-(`/foundry/admin`) both read status. Only Foundry Admin offers start and stop.
+before calling the controller. The status card on `/foundry` offers
+start and stop only to Members with `foundry-admin`.
 The controller does not check Member grants.
 
 The site names the Member in the `X-Lobby-Member` header. Reads ignore it
@@ -175,9 +175,10 @@ host. Other callers that reach the handler, including the local listener,
 get `404` with `{"code":"not_found"}`. Request headers cannot grant access.
 
 The Lobby checks the Member's `foundry-admin` grant before calling this
-route. Its player page calls `GET /server` even for an admin. Player and
-change responses omit both `checks.users` and `idle_stop_at`. The controller
-keeps the count and both world fields out of its logs.
+route. The status card uses `GET /admin/server` for admins and
+`GET /server` for other players. Player and change responses omit both
+`checks.users` and `idle_stop_at`. The controller keeps the count and both
+world fields out of its logs.
 
 The [host sampler](operations.md#connected-users) checks for a non-negative
 JSON integer up to `9007199254740991`, the largest safe integer in JavaScript.
