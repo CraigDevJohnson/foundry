@@ -227,7 +227,7 @@ override and control scripts, follow the [offline host checks](../../../docs/hos
 These need a live system. Say so; do not claim them from a run.
 
 - AWS itself: the roles' permissions, the `AWS_IAM` Function URL, the site's signing, the `foundry-idle-stop` rule, the Lambda timeout, the log group and the alarms.
-- The export on the host, its upload, the party bucket's settings and its lifecycle rules. `tests/party` tests the extractor on its own.
+- The export on the host, its upload, the party bucket's settings and its lifecycle rules. [Host contract](../../../docs/host-contract.md#check-a-change-offline) covers the reader and both rendered stops.
 - Running `foundry-stop` or `foundry-shutdown` through Systems Manager, stopping Foundry on the host, the reverse proxy, and certificate renewal.
 - `task run`, `task host:status`, `task host:start`, `task host:stop`, `task host:proxy`, the Host control workflow and `scripts/live-checks.py`: all of them reach AWS or the real host.
 - The Lobby's site, its `/foundry` page, sign-in and Member grants.

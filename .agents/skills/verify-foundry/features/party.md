@@ -1,6 +1,9 @@
 # Party
 
-The site can read the party of each world as the host last exported it: `GET /parties` names the worlds, `GET /parties/{world}` answers the characters and their companions, and `GET /parties/{world}/{export}/portraits/{id}` answers a small JPEG. The answers come from the stored export, so they are the same while the host is off. Only the controller's own site gets them. The Lobby's `/foundry` page shows them to a group.
+The Lobby can read each world's last party export even while the host is off.
+`GET /parties` lists the worlds. `GET /parties/{world}` returns the characters
+and their companions. `GET /parties/{world}/{export}/portraits/{id}` returns
+a small JPEG. Only the controller's own site role can read them.
 
 ## Sub-features
 
@@ -19,7 +22,7 @@ The site can read the party of each world as the host last exported it: `GET /pa
 
 ## How to get to it (user POV)
 
-- Open The Lobby's `/foundry` page. The site sends signed `GET` requests to the controller's Function URL. Drive this entry point with `control-foundry invoke`.
+- Use `control-foundry invoke` for the site's signed calls to the Function URL. The page that will display the party is [The Lobby #463](https://github.com/CraigDevJohnson/the-lobby/issues/463).
 - An operator who runs `task run` gets `404` from these routes on the local port. Drive that refusal with `control-foundry request`.
 
 ## Driving it with control-foundry
@@ -54,7 +57,7 @@ control-foundry invoke GET /parties/test-world --label party-read --expect-statu
 - **First portrait.** No small copy is kept yet. The controller reads the original only from the export it checked, keeps one copy, and confirms the export last. `--expect-portrait` checks the base64 encoding, the size, the signature, the dimensions, the metadata and the crop.
 
 ```sh
-control-foundry invoke GET /parties/test-world/test-1/portraits/m1 --label party-portrait --expect-status 200 --expect-header 'Content-Type: image/jpeg' --expect-header 'Cache-Control: no-store' --expect-portrait red,green,blue,yellow --expect-calls ec2=0,ssm=0,GetObject=3,PutObject=1,HeadObject=1 --expect-call GetObject:Key=exports/current/test-world,IfMatch=current --expect-call PutObject:Key=exports/small/test-world/test-1/m1.jpg,ContentType=image/jpeg --expect-call HeadObject:Key=exports/current/test-world,IfMatch=current
+control-foundry invoke GET /parties/test-world/test-1/portraits/m1 --label party-portrait --expect-status 200 --expect-header 'Content-Type: image/jpeg' --expect-header 'Cache-Control: no-store' --expect-portrait red,green,blue,yellow --expect-calls ec2=0,ssm=0,GetObject=3,ListObjectsV2=1,PutObject=1,HeadObject=1 --expect-call GetObject:Key=exports/current/test-world,IfMatch=current --expect-call PutObject:Key=exports/small/test-world/test-1/m1.jpg,ContentType=image/jpeg --expect-call HeadObject:Key=exports/current/test-world,IfMatch=current
 ```
 
 - **Check after.** Repeat the first check. It exits 0.
@@ -66,7 +69,7 @@ control-foundry expect --label "party-portrait after" --world host=stopped,party
 - **Kept copy.** The second read serves the copy: two reads, nothing written, and the export still confirmed.
 
 ```sh
-control-foundry invoke GET /parties/test-world/test-1/portraits/m1 --label party-copy --expect-status 200 --expect-portrait red,green,blue,yellow --expect-calls ec2=0,ssm=0,GetObject=2,PutObject=0,HeadObject=1 --expect-call GetObject:Key=exports/small/test-world/test-1/m1.jpg --expect-call HeadObject:Key=exports/current/test-world,IfMatch=current
+control-foundry invoke GET /parties/test-world/test-1/portraits/m1 --label party-copy --expect-status 200 --expect-portrait red,green,blue,yellow --expect-calls ec2=0,ssm=0,GetObject=2,ListObjectsV2=0,PutObject=0,HeadObject=1 --expect-call GetObject:Key=exports/small/test-world/test-1/m1.jpg --expect-call HeadObject:Key=exports/current/test-world,IfMatch=current
 ```
 
 - **Other portraits.** The companion's picture is wide and the third member's is tall. Each starts at another color, so one can't pass for another.
