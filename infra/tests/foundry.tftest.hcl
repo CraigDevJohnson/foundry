@@ -187,21 +187,25 @@ run "host_role_is_least_privilege" {
     error_message = "The host may publish only the users and world tags on its own Foundry instance."
   }
 
-  # The condition is ArnLike on any instance here, never one instance's ID: a
-  # rebuild must keep working without a change to this role.
   assert {
     condition = jsonencode([
       for s in data.aws_iam_policy_document.host.statement : {
+        effect     = coalesce(s.effect, "Allow")
         actions    = sort(s.actions)
         resources  = sort(s.resources)
-        conditions = [for c in s.condition : [c.test, c.variable, c.values]]
-      } if anytrue([for a in s.actions : startswith(a, "s3:")])
+        conditions = { for c in s.condition : c.variable => [c.test, sort(c.values)] }
+      } if anytrue([for a in s.actions : startswith(lower(a), "s3:")])
       ]) == jsonencode([{
-        actions    = ["s3:DeleteObject", "s3:PutObject"]
-        resources  = ["arn:aws:s3:::foundry-party-793680745829/exports/current/*"]
-        conditions = [["ArnLike", "ec2:SourceInstanceARN", ["arn:aws:ec2:us-west-2:793680745829:instance/*"]]]
+        effect    = "Allow"
+        actions   = ["s3:DeleteObject", "s3:PutObject"]
+        resources = ["arn:aws:s3:::foundry-party-793680745829/exports/current/*"]
+        conditions = {
+          "ec2:SourceInstanceARN"    = ["ArnLike", ["arn:aws:ec2:us-west-2:793680745829:instance/*"]]
+          "aws:Ec2InstanceSourceVpc" = ["StringEquals", [data.aws_vpc.default.id]]
+          "aws:PrincipalTag/project" = ["StringEquals", ["foundry"]]
+        }
     }])
-    error_message = "The host may only write and delete under exports/current/, from an instance in this account and Region: no read, no listing and no small portraits."
+    error_message = "Only Foundry role credentials issued to EC2 in the host VPC, account and Region may write and delete exports/current/."
   }
 
   assert {
@@ -857,22 +861,26 @@ run "controller_role_is_least_privilege" {
     condition = alltrue([
       for d in data.aws_iam_policy_document.controller : jsonencode([
         for s in d.statement : {
+          effect     = coalesce(s.effect, "Allow")
           actions    = sort(s.actions)
           resources  = sort(s.resources)
           conditions = [for c in s.condition : [c.test, c.variable, c.values]]
         } if anytrue([for a in s.actions : startswith(a, "s3:")])
         ]) == jsonencode([
         {
+          effect     = "Allow"
           actions    = ["s3:ListBucket"]
           resources  = ["arn:aws:s3:::foundry-party-793680745829"]
           conditions = [["StringLike", "s3:prefix", ["exports/*"]]]
         },
         {
+          effect     = "Allow"
           actions    = ["s3:GetObject"]
           resources  = ["arn:aws:s3:::foundry-party-793680745829/exports/*"]
           conditions = []
         },
         {
+          effect     = "Allow"
           actions    = ["s3:PutObject"]
           resources  = ["arn:aws:s3:::foundry-party-793680745829/exports/small/*"]
           conditions = []

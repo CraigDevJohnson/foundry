@@ -137,9 +137,8 @@ data "aws_iam_policy_document" "host" {
     }
   }
 
-  # Only from an instance in this account and Region. The instance ID isn't
-  # pinned, because the deploy role rebuilds the host but can't change this
-  # policy, and ec2:InstanceID isn't in an S3 request.
+  # S3 has no target ec2:InstanceID. The deploy role can replace the host
+  # in its VPC but cannot change this policy to name a new instance.
   statement {
     sid       = "PublishPartyExport"
     actions   = ["s3:PutObject", "s3:DeleteObject"]
@@ -149,6 +148,18 @@ data "aws_iam_policy_document" "host" {
       test     = "ArnLike"
       variable = "ec2:SourceInstanceARN"
       values   = ["arn:aws:ec2:${local.region}:${local.workloads_account_id}:instance/*"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:Ec2InstanceSourceVpc"
+      values   = [data.aws_vpc.default.id]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:PrincipalTag/project"
+      values   = ["foundry"]
     }
   }
 }
