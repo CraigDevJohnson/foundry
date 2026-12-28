@@ -46,6 +46,9 @@ def heredoc(script, writer, tag, *, quoted=True):
 
 def extract(root, plan):
     resources = {r["address"]: r["change"]["after"] for r in plan["resource_changes"]}
+    for address, resource in resources.items():
+        if address.startswith("aws_ssm_document.") and len(resource["content"].encode()) > 64 * 1024:
+            sys.exit(f"{address} exceeds the 64 KiB document limit")
     compressed = base64.b64decode(resources["aws_instance.host"]["user_data_base64"], validate=True)
     if len(compressed) > 16 * 1024:
         sys.exit("EC2 user data exceeds 16 KiB")
@@ -70,6 +73,18 @@ def extract(root, plan):
     (root / "standalone-shutdown.sh").write_text(command(resources["aws_ssm_document.shutdown"]))
     shutdown = heredoc(stop, 'if ! cat >"$shutdown"', "FOUNDRY_SHUTDOWN_SCRIPT")
     (root / "shutdown.sh").write_text(shutdown)
+    programs = root / "usr/local/sbin"
+    programs.mkdir(parents=True)
+    for name, tag in [
+        ("foundry-users", "USERS"),
+        ("foundry-party.cjs", "PARTY"),
+        ("foundry-party-export", "PARTY_EXPORT"),
+    ]:
+        program = heredoc(proxy, f"install_script /usr/local/sbin/{name}", f"FOUNDRY_{tag}")
+        if heredoc(user_data, f"cat >/usr/local/sbin/{name}", tag) != program:
+            sys.exit(f"First boot and Proxy install different copies of {name}")
+        (programs / name).write_text(program)
+        (programs / name).chmod(0o755)
     setup = heredoc(proxy, "install_script /usr/local/sbin/foundry-proxy-setup", "FOUNDRY_PROXY_SETUP")
     hook = heredoc(proxy, "install_script /usr/local/sbin/foundry-cert-deploy", "FOUNDRY_CERT_DEPLOY")
     (root / "foundry-proxy-setup.sh").write_text(setup)

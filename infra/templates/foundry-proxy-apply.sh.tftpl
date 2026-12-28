@@ -27,6 +27,12 @@ ${proxy_options}FOUNDRY_PROXY_OPTIONS
 install_script /usr/local/sbin/foundry-users <<'FOUNDRY_USERS'
 ${user_sampler}FOUNDRY_USERS
 
+install_script /usr/local/sbin/foundry-party.cjs <<'FOUNDRY_PARTY'
+${party_reader}FOUNDRY_PARTY
+
+install_script /usr/local/sbin/foundry-party-export <<'FOUNDRY_PARTY_EXPORT'
+${party_export}FOUNDRY_PARTY_EXPORT
+
 install_script /usr/local/sbin/foundry-proxy-setup <<'FOUNDRY_PROXY_SETUP'
 ${proxy_setup}FOUNDRY_PROXY_SETUP
 

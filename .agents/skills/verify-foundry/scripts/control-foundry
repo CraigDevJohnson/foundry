@@ -3,13 +3,13 @@
 
 A run is one launch: the controller built from this checkout, started twice
 (on a local port, as `task run` serves it, and on a stand-in Lambda runtime,
-as the Function URL serves it), against stand-ins for EC2, Systems Manager
-and Foundry's join page. Nothing here needs AWS credentials or reaches AWS,
+as the Function URL serves it), against stand-ins for EC2, Systems Manager,
+S3 and Foundry's join page. Nothing here needs AWS credentials or reaches AWS,
 GitHub or the real host.
 
   control-foundry launch                 build, start and self-check a run
   control-foundry doctor                 is this run worth driving? It only reads
-  control-foundry world ...              set what the stand-in host looks like
+  control-foundry world ...              set what the stand-in host and bucket look like
   control-foundry request METHOD PATH    ask the controller on its local port
   control-foundry invoke METHOD PATH     ask the controller on Lambda
   control-foundry idle-check             run the scheduled idle check on Lambda
@@ -25,6 +25,7 @@ drive step is written to .verify/<run id>/ in this checkout, which cleanup
 never removes. Python standard library only, 3.9 or newer.
 """
 import argparse
+import base64
 import datetime
 import hashlib
 import http.client
@@ -44,6 +45,8 @@ import urllib.request
 import uuid
 
 sys.dont_write_bytecode = True
+
+import party
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parents[3]
@@ -75,9 +78,12 @@ STALE = ('Run %s is stale: it stopped without a cleanup, so nothing can drive it
 # the controller must never ask for. Any other name is a typing mistake, and 0
 # calls of it would always be true.
 AWS_OPERATIONS = ('DescribeInstances', 'StartInstances', 'CreateTags', 'DescribeInstanceInformation', 'SendCommand',
-                  'GetCommandInvocation')
+                  'GetCommandInvocation') + party.OPERATIONS
 AWS_REFUSED = ('StopInstances', 'RebootInstances', 'TerminateInstances', 'RunInstances', 'DeleteTags',
-               'ModifyInstanceAttribute', 'ListCommands', 'ListCommandInvocations', 'CancelCommand')
+               'ModifyInstanceAttribute', 'ListCommands', 'ListCommandInvocations', 'CancelCommand',
+               'DeleteObject', 'CopyObject', 'ListBuckets')
+# A count can also be about every call to one service.
+AWS_SERVICES = ('ec2', 'ssm', 's3')
 CHECK_NAMES = ('host', 'agent', 'foundry', 'stop')
 IDLE_SINCE_TAG = 'foundry:idle-since'
 # What the foundry-idle-stop rule sends the function (infra/controller.tf).
@@ -85,6 +91,10 @@ IDLE_CHECK_EVENT = {'foundry': 'idle-check'}
 # What a command run through cli keeps of the caller's environment. Nothing
 # else is passed on, so no token or key in it reaches a command or the evidence.
 CLI_KEEPS = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TERM', 'TZ', 'LANG')
+# How much of one answer a step shows. The checks read all of it.
+SHOWN_CHARACTERS = 4000
+# How far a color in a JPEG may be from the one that was drawn.
+COLOR_TOLERANCE = 40
 
 
 class Failure(Exception):
@@ -154,12 +164,14 @@ def known_operation(operation):
 
 
 def call_counts(text):
-    """Operation=count,... as a dictionary of whole numbers, or none: no AWS call at all."""
+    """Operation=count,... as a dictionary of whole numbers, or none: no AWS call
+    at all. A service, such as ec2, stands for every call to it."""
     if text.strip() == 'none':
         return {}
     counts = pairs(text)
     for operation, count in counts.items():
-        known_operation(operation)
+        if operation not in AWS_SERVICES:
+            known_operation(operation)
         if not count.isdigit():
             raise argparse.ArgumentTypeError('write %s=%s as an AWS operation and how often, such as SendCommand=1'
                                              % (operation, count))
@@ -173,6 +185,19 @@ def call_condition(text):
     if not separator:
         raise argparse.ArgumentTypeError('write an AWS call as OPERATION:KEY=VALUE,...')
     return known_operation(operation.strip()), pairs(parameters)
+
+
+def after_condition(text):
+    """OPERATION or OPERATION:KEY=VALUE,... as (operation, parameters)."""
+    return call_condition(text) if ':' in text else (known_operation(text), {})
+
+
+def portrait_quarters(text):
+    """Four color names: top left, top right, bottom left, bottom right."""
+    colors = parts(text)
+    if len(colors) != 4 or set(colors) - set(party.COLORS):
+        raise argparse.ArgumentTypeError('write four of these colors, separated by commas: ' + ', '.join(party.COLORS))
+    return colors
 
 
 def log_condition(text):
@@ -528,6 +553,9 @@ def world_lines(world):
         'tags: ' + ', '.join('%s=%s' % item for item in sorted(world['tags'].items())),
         'faults: ' + (', '.join('%s=%s' % (operation, fault['code'])
                                 for operation, fault in sorted(world['faults'].items())) or 'none'),
+        'party exports: ' + (', '.join('%s %s' % item for item in sorted(world['party']['exports'].items())) or 'none')
+        + '; %d small copies; a missing key answers %d'
+        % (world['party']['small_copies'], world['party']['missing_key']),
     ] + (['still to come: ' + world['deferred']] if world.get('deferred') else [])
 
 
@@ -588,6 +616,15 @@ def build_controller(run):
     run.record['controller_sha256'] = sha256_file(binary)
 
 
+def build_portrait_reader(run):
+    """The program that decodes a portrait for --expect-portrait."""
+    result = subprocess.run(['go', 'build', '-trimpath', '-buildvcs=false', '-o',
+                             str(run.scratch / 'bin' / 'portrait-colors'), str(SCRIPTS / 'portrait_colors.go')],
+                            cwd=str(REPO), capture_output=True, text=True)
+    if result.returncode:
+        raise Failure('scripts/portrait_colors.go does not build:\n' + (result.stdout + result.stderr).strip())
+
+
 def start_standins(run, ttl_minutes):
     log = open(run.scratch / 'logs' / 'standin.log', 'ab')
     tls = run.scratch / 'tls'
@@ -632,11 +669,11 @@ def self_check(run):
     window = Window(run)
     lines, failures = [], []
     for via in ('listener', 'lambda'):
-        status, _, body = ask(run, via, 'GET', '/server')
-        lines.append('%s: GET /server -> %d %s' % (via, status, body.strip()))
-        if status != 200 or answer_of(body).get('state') != 'ready':
-            failures.append('through the %s, GET /server answered %d %s, not state ready' % (via, status,
-                                                                                               body.strip()))
+        status, _, content = ask(run, via, 'GET', '/server')
+        shown = clip_text(body_text(content).strip())
+        lines.append('%s: GET /server -> %d %s' % (via, status, shown))
+        if status != 200 or answer_of(content).get('state') != 'ready':
+            failures.append('through the %s, GET /server answered %d %s, not state ready' % (via, status, shown))
     lines += window.lines()
     run.control('POST', '/world', {'op': 'reset'})
     mark_reset(run)
@@ -719,6 +756,7 @@ def command_launch(arguments):
             (scratch / name).mkdir(mode=0o700)
         make_certificates(run)
         build_controller(run)
+        build_portrait_reader(run)
         start_standins(run, arguments.ttl_minutes)
         run.record['status'] = 'live'
         run.save()
@@ -799,16 +837,16 @@ def command_doctor(arguments):
                 status_code, _, _ = reads.ask('listener', 'GET', '/healthz')
                 check('local port answers', status_code == 204,
                       'GET %s/healthz -> %d' % (run.record['url'], status_code))
-                status_code, _, body = reads.ask('listener', 'GET', '/server')
+                status_code, _, content = reads.ask('listener', 'GET', '/server')
                 expected = 404 if world['host'] in ('absent', 'terminated') else 200
-                observed = (answer_of(body).get('checks') or {}).get('host')
+                observed = (answer_of(content).get('checks') or {}).get('host')
                 after = run.control('GET', '/state')
                 faulted = 'DescribeInstances' in world['faults']
                 check('controller reads the stand-in host',
                       after['calls'] > before['calls'] and (faulted or (
                           status_code == expected and (expected == 404 or observed == world['host']))),
                       'stand-in host %s, GET /server -> %d%s, %d AWS calls reached the stand-in'
-                      % (world['host'], status_code, ' checks.host %s' % observed if observed else '',
+                      % (world['host'], status_code, ' checks.host %s' % safe_field(observed) if observed else '',
                          after['calls'] - before['calls']))
                 status_code, _, _ = reads.ask('lambda', 'GET', '/healthz')
                 check('controller on Lambda answers', status_code == 204, 'GET /healthz -> %d' % status_code)
@@ -860,6 +898,12 @@ def command_world(arguments):
         change = {'op': 'tag', 'key': arguments.key, 'value': arguments.value}
     elif action == 'idle-since':
         change = {'op': 'idle-since', 'ago': arguments.ago}
+    elif action == 'party':
+        change = {'op': 'party', 'action': arguments.party_action}
+        change.update({name: getattr(arguments, name) for name in ('world', 'export', 'empty', 'broken', 'status')
+                       if hasattr(arguments, name)})
+        if getattr(arguments, 'after', None):
+            change['after'], change['after_params'] = arguments.after
     else:
         change = {'op': 'fault', 'operation': arguments.operation, 'code': arguments.code, 'http': arguments.http}
     world = run.control('POST', '/world', change)['world']
@@ -890,7 +934,7 @@ def request_headers(arguments):
 
 
 def ask(run, via, method, path, headers=(), body=None, caller='site', member=None):
-    """One request to the controller: (status, headers, body text)."""
+    """One request to the controller: (status, headers, body bytes)."""
     if via == 'listener':
         return ask_listener(run, method, path, list(headers), body)
     return ask_lambda(run, method, path, list(headers), body, caller, member)
@@ -912,8 +956,7 @@ def ask_listener(run, method, path, headers, body):
             connection.putheader(name, value)
         connection.endheaders(data)
         response = connection.getresponse()
-        text = response.read().decode('utf-8', 'replace')
-        return response.status, response.getheaders(), text
+        return response.status, response.getheaders(), response.read()
     except OSError as error:
         raise Failure('The controller on %s did not answer (%s). Run: control-foundry doctor'
                       % (run.record['url'], error))
@@ -948,27 +991,63 @@ def function_url_event(method, path, headers, body, caller, member):
     return event
 
 
+def body_text(content):
+    """An answer's body as text. Bytes that are not text are described and never
+    shown: a terminal and the evidence have no use for them."""
+    try:
+        text = content.decode()
+    except UnicodeDecodeError:
+        text = None
+    if text is None or '\ufffd' in text or not all(char.isprintable() or char in '\r\n\t' for char in text):
+        return '<%d bytes that are not text, sha256 %s>' % (len(content), hashlib.sha256(content).hexdigest()[:16])
+    return text
+
+
+def clip_text(text):
+    if len(text) > SHOWN_CHARACTERS:
+        return '%s... (%d characters in all)' % (text[:SHOWN_CHARACTERS], len(text))
+    return text
+
+
+def safe_field(value):
+    if value is None:
+        return None
+    return clip_text(body_text(str(value).encode()))
+
+
 def ask_lambda(run, method, path, headers, body, caller, member):
+    status, answered, content, _ = lambda_answer(run, method, path, headers, body, caller, member)
+    return status, answered, content
+
+
+def lambda_answer(run, method, path, headers, body, caller, member):
+    """(status, headers, the body's bytes, whether they came base64-encoded), as
+    the Function URL reads the function's answer."""
     answer = invoke_function(run, function_url_event(method, path, headers, body, caller, member))
     try:
         response = json.loads(answer)
-        return int(response['statusCode']), sorted((response.get('headers') or {}).items()), response.get('body', '')
-    except (ValueError, KeyError, TypeError):
-        raise Failure('The function answered something a Function URL could not return: ' + answer)
+        encoded = response.get('isBase64Encoded') is True
+        content = (response.get('body') or '').encode()
+        if encoded:
+            content = base64.b64decode(content, validate=True)
+        return int(response['statusCode']), sorted((response.get('headers') or {}).items()), content, encoded
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Failure('The function answered something a Function URL could not return: '
+                      + body_text(answer[:500].encode()))
 
 
 def invoke_function(run, event):
     """Hand the function one event: the text it answered."""
     answer = run.control('POST', '/invoke', {'event': event}, timeout=40)['result']
     if answer['kind'] != 'response':
-        raise Failure('The function failed instead of answering: ' + answer['body'])
+        raise Failure('The function failed instead of answering: ' + clip_text(body_text(answer['body'].encode())))
     return answer['body']
 
 
-def answer_of(text):
+def answer_of(content):
     """The JSON object in an answer's body, or an empty one."""
     try:
-        answer = json.loads(text)
+        answer = json.loads(content)
     except ValueError:
         return {}
     return answer if isinstance(answer, dict) else {}
@@ -981,7 +1060,7 @@ def exchange_lines(method, path, headers, body, status, answered, text):
     lines.append('< HTTP %d' % status)
     lines += ['< %s: %s' % header for header in answered if header[0].lower() != 'date']
     if text:
-        lines += ['<', '< ' + text.strip()]
+        lines += ['<', '< ' + clip_text(text.strip())]
     return lines
 
 
@@ -1008,11 +1087,43 @@ def call_has(call, wanted):
     return True
 
 
-def exchange_results(arguments, status, answered, text, window, took):
+def calls_of(calls, wanted):
+    """How many of these calls are of an operation, or of a service."""
+    return sum(1 for call in calls if wanted in (call['operation'], call['service']))
+
+
+def portrait_results(run, wanted, content, encoded):
+    """What --expect-portrait checks, as (what, passed, saw): the answer is a
+    whole small JPEG with no metadata that shows the right part of the drawing."""
+    results = [('the portrait came base64-encoded', encoded, 'isBase64Encoded %s' % str(encoded).lower()),
+               ('the portrait is at most %d bytes' % party.MAX_COPY_BYTES, len(content) <= party.MAX_COPY_BYTES,
+                len(content))]
+    try:
+        facts = party.jpeg_facts(content)
+    except ValueError as error:
+        return results + [('the portrait is a whole JPEG', False, error)]
+    size, extra = (facts['width'], facts['height']), party.metadata(facts)
+    results += [('the portrait is a whole JPEG', True, 'its signature, one scan and its end'),
+                ('the portrait is %d by %d' % (party.PORTRAIT_SIZE, party.PORTRAIT_SIZE),
+                 size == (party.PORTRAIT_SIZE, party.PORTRAIT_SIZE), '%d by %d' % size),
+                ('the portrait has no metadata', not extra, ', '.join(extra) or 'none')]
+    decoded = subprocess.run([str(run.scratch / 'bin' / 'portrait-colors')], input=content, capture_output=True)
+    if decoded.returncode:
+        return results + [('the portrait decodes', False, body_text(decoded.stderr).strip())]
+    for place, name, seen in zip(('top left', 'top right', 'bottom left', 'bottom right'), wanted,
+                                 json.loads(decoded.stdout)['quarters']):
+        near = all(abs(saw - drawn) <= COLOR_TOLERANCE
+                   for color in seen for saw, drawn in zip(color, party.COLORS[name]))
+        results.append(('the portrait\'s %s quarter is %s to its corner' % (place, name), near,
+                        'middle %s, corner %s' % tuple(seen)))
+    return results
+
+
+def exchange_results(arguments, status, answered, content, window, took):
     """Each --expect-... of a request or an invoke as (what, passed, saw). They
     check this one exchange: the answer, and what the controller did for it."""
     results = []
-    answer = answer_of(text)
+    answer = answer_of(content)
     if arguments.expect_status is not None:
         results.append(('the answer is HTTP %d' % arguments.expect_status, status == arguments.expect_status,
                         'HTTP %d' % status))
@@ -1021,23 +1132,25 @@ def exchange_results(arguments, status, answered, text, window, took):
         results.append(('the answer took %g to %g seconds' % (low, high), low <= took <= high, '%.1f' % took))
     if arguments.expect_code is not None:
         results.append(('the answer\'s code is %s' % arguments.expect_code,
-                        answer.get('code') == arguments.expect_code, answer.get('code')))
+                        answer.get('code') == arguments.expect_code, safe_field(answer.get('code'))))
     if arguments.expect_state is not None:
         results.append(('the answer\'s state is %s' % arguments.expect_state,
-                        answer.get('state') == arguments.expect_state, answer.get('state')))
+                        answer.get('state') == arguments.expect_state, safe_field(answer.get('state'))))
     for key, value in sorted((arguments.expect_checks or {}).items()):
         saw = (answer.get('checks') or {}).get(key)
-        results.append(('the answer\'s checks.%s is %s' % (key, value), saw == value, saw))
+        results.append(('the answer\'s checks.%s is %s' % (key, value), saw == value, safe_field(saw)))
     for needle in arguments.expect_body or []:
-        results.append(('the answer\'s body has %r' % needle, needle in text,
-                        'it' if needle in text else 'no such text'))
+        found = needle.encode() in content
+        results.append(('the answer\'s body has %r' % needle, found,
+                        'it' if found else 'no such text'))
     for needle in arguments.expect_absent or []:
-        results.append(('the answer\'s body does not have %r' % needle, needle not in text,
-                        'it in the body' if needle in text else 'no such text'))
+        found = needle.encode() in content
+        results.append(('the answer\'s body does not have %r' % needle, not found,
+                        'it in the body' if found else 'no such text'))
     for name, value in arguments.expect_header or []:
         seen = [found for key, found in answered if key.lower() == name.lower()]
         results.append(('the answer carries %s: %s' % (name, value), value in seen,
-                        ', '.join(seen) or 'no such header'))
+                        ', '.join(safe_field(found) for found in seen) or 'no such header'))
     return results + effect_results(arguments, window)
 
 
@@ -1051,7 +1164,7 @@ def effect_results(arguments, window):
             results.append(('the controller made no AWS call in this step', not calls,
                             ', '.join(call['operation'] for call in calls) or 'none'))
         for operation, count in sorted(arguments.expect_calls.items()):
-            saw = sum(1 for call in calls if call['operation'] == operation)
+            saw = calls_of(calls, operation)
             results.append(('%s calls in this step: %d' % (operation, count), saw == count, saw))
     for operation, wanted in arguments.expect_call or []:
         made = [call for call in window.aws_calls() if call['operation'] == operation]
@@ -1084,11 +1197,11 @@ def command_request(arguments):
     headers, body = request_headers(arguments)
     window = Window(run)
     began = time.monotonic()
-    status, answered, text = ask_listener(run, arguments.method, arguments.path, headers, body)
+    status, answered, content = ask_listener(run, arguments.method, arguments.path, headers, body)
     took = time.monotonic() - began
-    lines = exchange_lines(arguments.method, arguments.path, headers, body, status, answered, text)
+    lines = exchange_lines(arguments.method, arguments.path, headers, body, status, answered, body_text(content))
     lines += window.lines()
-    verdict, checked = verdict_lines(exchange_results(arguments, status, answered, text, window, took))
+    verdict, checked = verdict_lines(exchange_results(arguments, status, answered, content, window, took))
     run.step('request', arguments.label, '%s %s on the local port -> %d' % (arguments.method, arguments.path, status),
              checked + lines, verdict)
     return 1 if verdict == 'FAIL' else 0
@@ -1099,16 +1212,19 @@ def command_invoke(arguments):
     headers, body = request_headers(arguments)
     window = Window(run)
     began = time.monotonic()
-    status, answered, text = ask_lambda(run, arguments.method, arguments.path, headers, body,
-                                        arguments.caller, arguments.member)
+    status, answered, content, encoded = lambda_answer(run, arguments.method, arguments.path, headers, body,
+                                                       arguments.caller, arguments.member)
     took = time.monotonic() - began
     shown = list(headers)
     if arguments.member is not None:
         shown.append(('X-Lobby-Member', arguments.member))
     lines = ['caller AWS verified: %s' % (CALLERS.get(arguments.caller, arguments.caller) or 'none (unsigned)')]
-    lines += exchange_lines(arguments.method, arguments.path, shown, body, status, answered, text)
+    lines += exchange_lines(arguments.method, arguments.path, shown, body, status, answered, body_text(content))
     lines += window.lines(settle='lambda')
-    verdict, checked = verdict_lines(exchange_results(arguments, status, answered, text, window, took))
+    results = exchange_results(arguments, status, answered, content, window, took)
+    if arguments.expect_portrait:
+        results += portrait_results(run, arguments.expect_portrait, content, encoded)
+    verdict, checked = verdict_lines(results)
     run.step('invoke', arguments.label, '%s %s on Lambda as %s -> %d'
              % (arguments.method, arguments.path, arguments.caller, status), checked + lines, verdict)
     return 1 if verdict == 'FAIL' else 0
@@ -1119,7 +1235,8 @@ def command_idle_check(arguments):
     window = Window(run)
     answer = invoke_function(run, IDLE_CHECK_EVENT)
     # The function logs the check before it answers, and writes no request line to wait for.
-    lines = ['event: ' + json.dumps(IDLE_CHECK_EVENT), 'the function answered: ' + answer] + window.lines(settle=None)
+    lines = ['event: ' + json.dumps(IDLE_CHECK_EVENT),
+             'the function answered: ' + clip_text(body_text(answer.encode()))] + window.lines(settle=None)
     verdict, checked = verdict_lines(effect_results(arguments, window))
     run.step('idle-check', arguments.label, 'the scheduled idle check on Lambda', checked + lines, verdict)
     return 1 if verdict == 'FAIL' else 0
@@ -1176,18 +1293,20 @@ def command_expect(arguments):
         # This read is control-foundry's own: it sets off no waiting world
         # change, and --calls, --log and --never-logged below leave it out.
         with OwnReads(run) as reads:
-            status, answered, text = reads.ask(arguments.via, 'GET', '/server')
-        answer = answer_of(text)
+            status, answered, content = reads.ask(arguments.via, 'GET', '/server')
+        text = body_text(content)
+        answer = answer_of(content)
         if arguments.state is not None:
             result('state is %s' % arguments.state, status == 200 and answer.get('state') == arguments.state,
-                   answer.get('state') if status == 200 else 'HTTP %d %s' % (status, text.strip()))
+                   safe_field(answer.get('state')) if status == 200 else 'HTTP %d %s' % (status,
+                                                                                         clip_text(text.strip())))
         for key, value in sorted(wanted_checks.items()):
             saw = (answer.get('checks') or {}).get(key)
-            result('checks.%s is %s' % (key, value), saw == value, saw)
+            result('checks.%s is %s' % (key, value), saw == value, safe_field(saw))
         if arguments.status is not None:
             result('GET /server answers %d' % arguments.status, status == arguments.status, status)
         if arguments.code is not None:
-            result('code is %s' % arguments.code, answer.get('code') == arguments.code, answer.get('code'))
+            result('code is %s' % arguments.code, answer.get('code') == arguments.code, safe_field(answer.get('code')))
     state = run.control('GET', '/state')
     world = state['world']
     if arguments.calls is not None:
@@ -1197,11 +1316,13 @@ def command_expect(arguments):
             result('no AWS call since the last world reset', not calls,
                    ', '.join(call['operation'] for call in calls) or 'none')
         for operation, count in sorted(arguments.calls.items()):
-            saw = sum(1 for call in calls if call['operation'] == operation)
+            saw = calls_of(calls, operation)
             result('%s calls since the last world reset: %d' % (operation, count), saw == count, saw)
     held = {'host': world['host'], 'agent': world['agent'], 'join-page': world['join_page'],
             'stop-command': world['stop_command']['status'] if world['stop_command'] else 'none',
-            'idle-since': 'set' if world['tags'].get(IDLE_SINCE_TAG) else 'none'}
+            'idle-since': 'set' if world['tags'].get(IDLE_SINCE_TAG) else 'none',
+            'party': '+'.join('%s/%s' % item for item in sorted(world['party']['exports'].items())) or 'none',
+            'small-copies': str(world['party']['small_copies'])}
     for key, value in sorted((arguments.world or {}).items()):
         if key not in held:
             raise Failure('--world takes %s, not %r' % (', '.join(held), key))
@@ -1224,7 +1345,7 @@ def command_expect(arguments):
         lines += ['', 'the read behind this check, through the %s:' % arguments.via]
         lines += exchange_lines('GET', '/server', [], None, status, answered, text)
         lines += window.lines(settle='local' if arguments.via == 'listener' else 'lambda')
-    lines += ['', 'the stand-in host, as EC2 and Systems Manager now hold it:']
+    lines += ['', 'the stand-ins, as EC2, Systems Manager and S3 now hold them:']
     lines += ['  ' + line for line in world_lines(world)]
     run.step('expect', arguments.label, 'the end state is there' if passed else 'the end state is NOT there',
              lines, 'PASS' if passed else 'FAIL')
@@ -1331,7 +1452,7 @@ def write_summary(run):
                                             ', ended %s' % record['ended'] if record.get('ended') else ''),
              '- Controller: `./cmd/lambda` built for this computer, sha256 `%s`'
              % record.get('controller_sha256', 'not built')[:23],
-             '- Stand-ins: EC2 and Systems Manager, the join page and the Lambda Runtime API, all on 127.0.0.1. '
+             '- Stand-ins: EC2, Systems Manager and S3, the join page and the Lambda Runtime API, all on 127.0.0.1. '
              'No AWS credentials were used and the real host was never asked.',
              '- Tools: %s' % '; '.join('%s' % value for _, value in sorted(record.get('tools', {}).items())), '',
              '| Step | What | Result | File |', '|---|---|---|---|']
@@ -1476,7 +1597,8 @@ def parser():
     actions = world.add_subparsers(dest='action', required=True, metavar='ACTION')
     actions.add_parser('show', parents=[shared], help='print the stand-in host')
     actions.add_parser('reset', parents=[labelled],
-                       help='back to the baseline: host stopped, agent online, join page up, no stop, no faults')
+                       help='back to the baseline: host stopped, agent online, join page up, no stop, no '
+                            'party export, no faults')
     host = actions.add_parser('host', parents=[labelled], help='the state EC2 reports')
     host.add_argument('state', choices=['stopped', 'pending', 'running', 'stopping', 'shutting-down',
                                         'terminated', 'absent'])
@@ -1513,17 +1635,40 @@ def parser():
                               help='move the idle timer to this long ago, to stand in for time passing')
     idle.add_argument('ago', type=seconds, metavar='DURATION', help='such as 20m or 61m')
     fault = actions.add_parser('fault', parents=[labelled], help='make one AWS operation fail until set to ok')
-    fault.add_argument('operation', choices=['DescribeInstances', 'StartInstances', 'CreateTags',
-                                             'DescribeInstanceInformation', 'SendCommand', 'GetCommandInvocation'])
+    fault.add_argument('operation', choices=AWS_OPERATIONS)
     fault.add_argument('code', help='an AWS error code such as UnauthorizedOperation, hang (no answer in time), '
                                     'or ok to clear the fault')
     fault.add_argument('--http', type=int, default=400, help='the HTTP status of the error (default 400)')
+    exports = actions.add_parser('party', help='the party exports in the stand-in bucket')
+    party_actions = exports.add_subparsers(dest='party_action', required=True, metavar='PARTY_ACTION')
+    later = argparse.ArgumentParser(add_help=False, parents=[labelled])
+    later.add_argument('--after', type=after_condition, action=Once, metavar='OPERATION[:KEY=VALUE,...]',
+                       help='make the change right after the controller\'s next such AWS call: the host '
+                            'publishing between two calls')
+    of_world = argparse.ArgumentParser(add_help=False)
+    of_world.add_argument('--world', default='test-world', help='the world\'s ID (default test-world)')
+    export = party_actions.add_parser('export', parents=[later, of_world],
+                                      help='publish an invented party, in place of the world\'s current export')
+    export.add_argument('export', help='the export\'s ID, such as test-1')
+    content = export.add_mutually_exclusive_group()
+    content.add_argument('--empty', action='store_true', help='an export with no members')
+    content.add_argument('--broken', choices=party.BROKEN,
+                         help='a footer that is not JSON, lengths that do not add up, or a first original that '
+                              'is no picture')
+    party_actions.add_parser('remove', parents=[later, of_world], help='delete the world\'s current export')
+    party_actions.add_parser('spoil-copies', parents=[later],
+                             help='put a comment segment in every small copy the controller kept')
+    missing = party_actions.add_parser('missing-key', parents=[labelled],
+                                       help='how S3 answers a read of a key that is not there')
+    missing.add_argument('status', type=int, choices=[403, 404],
+                         help='403 AccessDenied (the baseline) or 404 NoSuchKey')
     world.set_defaults(handler=command_world)
 
     effects = argparse.ArgumentParser(add_help=False)
     did = effects.add_argument_group('checks of what the controller did in this one step')
     did.add_argument('--expect-calls', type=call_counts, action=Once, metavar='SendCommand=1,CreateTags=0',
-                     help='how often the controller called AWS operations, or none: no AWS call at all')
+                     help='how often the controller called AWS operations or services (ec2, ssm, s3), or none: no '
+                          'AWS call at all')
     did.add_argument('--expect-call', action='append', type=call_condition,
                      metavar='SendCommand:DocumentName=foundry-stop,TimeoutSeconds=60',
                      help='an AWS call the controller made, with these parameters; repeat it')
@@ -1548,6 +1693,11 @@ def parser():
                                   'unsigned, or a full session ARN')
             sub.add_argument('--member', help='the Member the site names in X-Lobby-Member')
         checks = sub.add_argument_group('checks of the answer')
+        if name == 'invoke':
+            checks.add_argument('--expect-portrait', type=portrait_quarters, action=Once,
+                                metavar='red,green,blue,yellow',
+                                help='the body is a small JPEG, base64-encoded, that shows these colors top left, '
+                                     'top right, bottom left and bottom right')
         checks.add_argument('--expect-status', type=int, action=Once, metavar='STATUS',
                             help='the HTTP status of the answer')
         checks.add_argument('--expect-code', type=some, action=Once, metavar='CODE',
@@ -1586,7 +1736,8 @@ def parser():
                              'none: no AWS call at all. The reads doctor and expect make themselves do not count')
     expect.add_argument('--world', type=pairs, action=Once, metavar='host=pending,stop-command=InProgress',
                         help='what the stand-in holds: host, agent, join-page, stop-command (a status or none), '
-                             'idle-since (set or none)')
+                             'idle-since (set or none), party (WORLD/EXPORT, joined by +, or none), '
+                             'small-copies (how many)')
     expect.add_argument('--tagged', type=parts, action=Once, metavar='foundry:stop-command,foundry:stop-requested',
                         help='tags the stand-in host must carry')
     expect.add_argument('--log', action='append', type=log_condition, metavar='stop:outcome=sent,caller=local',

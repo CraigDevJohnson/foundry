@@ -469,6 +469,7 @@ run "boundary_keeps_roles_to_foundry" {
           "ec2:DescribeInstances", "ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation",
           "ec2:DescribeVolumes", "ec2:DescribeSnapshots", "ec2:CreateSnapshots",
           "ec2:StartInstances", "ec2:StopInstances", "ssm:SendCommand", "ec2:CreateTags",
+          "s3:ListBucket", "s3:GetObject", "s3:PutObject",
         ], a)
       ]
     ]))
@@ -559,5 +560,133 @@ run "only_host_control_can_back_up_foundry" {
       anytrue([for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["Name", "project", "foundry-request"])])
     ])
     error_message = "Host control must be able to inspect backups and tag them only at creation with a nonempty list of permitted keys."
+  }
+}
+
+# --- Party exports ---
+
+run "party_bucket_is_private" {
+  command = plan
+
+  assert {
+    condition     = aws_s3_bucket.party.bucket == "foundry-party-793680745829" && !coalesce(aws_s3_bucket.party.force_destroy, false)
+    error_message = "The party bucket keeps its name, which the infra root repeats, and is never emptied by a destroy."
+  }
+
+  assert {
+    condition = (
+      aws_s3_bucket_public_access_block.party.bucket == "foundry-party-793680745829" &&
+      aws_s3_bucket_public_access_block.party.block_public_acls &&
+      aws_s3_bucket_public_access_block.party.block_public_policy &&
+      aws_s3_bucket_public_access_block.party.ignore_public_acls &&
+      aws_s3_bucket_public_access_block.party.restrict_public_buckets
+    )
+    error_message = "All four public access blocks must be on."
+  }
+
+  assert {
+    condition = (
+      aws_s3_bucket_ownership_controls.party.bucket == "foundry-party-793680745829" &&
+      one(aws_s3_bucket_ownership_controls.party.rule).object_ownership == "BucketOwnerEnforced"
+    )
+    error_message = "The bucket owner must own every object, with ACLs off."
+  }
+
+  assert {
+    condition = (
+      aws_s3_bucket_server_side_encryption_configuration.party.bucket == "foundry-party-793680745829" &&
+      one(one(aws_s3_bucket_server_side_encryption_configuration.party.rule).apply_server_side_encryption_by_default).sse_algorithm == "AES256"
+    )
+    error_message = "The bucket must encrypt with SSE-S3."
+  }
+
+  assert {
+    condition = jsonencode([
+      for s in data.aws_iam_policy_document.party_tls_only.statement : {
+        effect     = s.effect
+        actions    = sort(s.actions)
+        resources  = sort(s.resources)
+        principals = [for p in s.principals : [p.type, p.identifiers]]
+        conditions = [for c in s.condition : [c.test, c.variable, c.values]]
+      }
+      ]) == jsonencode([{
+        effect     = "Deny"
+        actions    = ["s3:*"]
+        resources  = ["arn:aws:s3:::foundry-party-793680745829", "arn:aws:s3:::foundry-party-793680745829/*"]
+        principals = [["*", ["*"]]]
+        conditions = [["Bool", "aws:SecureTransport", ["false"]]]
+    }]) && aws_s3_bucket_policy.party.bucket == "foundry-party-793680745829"
+    error_message = "The bucket policy must only deny every request without TLS. It grants nobody access."
+  }
+}
+
+run "party_lifecycle_keeps_current_exports" {
+  command = plan
+
+  assert {
+    condition = jsonencode([
+      for r in aws_s3_bucket_lifecycle_configuration.party.rule : {
+        status = r.status
+        prefix = one(r.filter).prefix
+        abort  = [for a in r.abort_incomplete_multipart_upload : a.days_after_initiation]
+        expire = [for e in r.expiration : e.days]
+      }
+      ]) == jsonencode([
+      { status = "Enabled", prefix = "exports/", abort = [7], expire = [] },
+      { status = "Enabled", prefix = "exports/small/", abort = [], expire = [7] },
+    ])
+    error_message = "Incomplete uploads end after 7 days and only small portraits expire: a current export never does."
+  }
+}
+
+# Host control shares this boundary, so each party grant names the controllers.
+run "only_controllers_reach_party_exports" {
+  command = plan
+
+  assert {
+    condition = jsonencode([
+      for s in data.aws_iam_policy_document.boundary.statement : {
+        effect     = coalesce(s.effect, "Allow")
+        actions    = sort(s.actions)
+        resources  = sort(s.resources)
+        conditions = { for c in s.condition : c.variable => [c.test, sort(c.values)] }
+      } if anytrue([for a in s.actions : startswith(a, "s3:")])
+      ]) == jsonencode([
+      {
+        effect    = "Allow"
+        actions   = ["s3:ListBucket"]
+        resources = ["arn:aws:s3:::foundry-party-793680745829"]
+        conditions = {
+          "aws:PrincipalArn" = ["ArnEquals", ["arn:aws:iam::793680745829:role/foundry-dev-controller", "arn:aws:iam::793680745829:role/foundry-prod-controller"]]
+          "s3:prefix"        = ["StringLike", ["exports/*"]]
+        }
+      },
+      {
+        effect    = "Allow"
+        actions   = ["s3:GetObject"]
+        resources = ["arn:aws:s3:::foundry-party-793680745829/exports/*"]
+        conditions = {
+          "aws:PrincipalArn" = ["ArnEquals", ["arn:aws:iam::793680745829:role/foundry-dev-controller", "arn:aws:iam::793680745829:role/foundry-prod-controller"]]
+        }
+      },
+      {
+        effect    = "Allow"
+        actions   = ["s3:PutObject"]
+        resources = ["arn:aws:s3:::foundry-party-793680745829/exports/small/*"]
+        conditions = {
+          "aws:PrincipalArn" = ["ArnEquals", ["arn:aws:iam::793680745829:role/foundry-dev-controller", "arn:aws:iam::793680745829:role/foundry-prod-controller"]]
+        }
+      },
+    ])
+    error_message = "The boundary lets only the two controllers list and read exports/ and write exports/small/. Host control gets no S3 access."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for s in data.aws_iam_policy_document.deployer.statement : [
+        for r in s.resources : startswith(r, "arn:aws:s3:::foundry-tofu-state-793680745829")
+      ] if s.effect != "Deny" && anytrue([for a in s.actions : startswith(a, "s3:") || startswith(a, "*")])
+    ]))
+    error_message = "The deploy role must have no access to the party bucket."
   }
 }

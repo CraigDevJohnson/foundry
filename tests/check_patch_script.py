@@ -69,6 +69,18 @@ LOCK = ['flock -n 9']
 STOP = LOCK + ['systemctl stop foundry.service']
 CHECK = STOP + ['ss -H -ltn sport = :30000']
 SYNC = CHECK + ['sync -f /foundry']
+PARTY = '/usr/local/sbin/foundry-party-export'
+# Fails with output. It writes to the stop's lock and the patch's saved
+# stderr if it still has them, which it must not.
+PARTY_DOUBLE = '''#!/bin/sh
+echo "party $*" >>party
+echo private >&2
+(echo private >&9) 2>/dev/null && echo "holds the lock" >>party
+(echo private >&3) 2>/dev/null && echo "holds stderr" >>party
+[ "$1" = world ] && echo demo-world && exit 0
+echo private
+exit 1
+'''
 POWER = ['shutdown --poweroff +1 Foundry is stopped; the host powers off for The Lobby']
 
 
@@ -128,6 +140,8 @@ class PatchTests(unittest.TestCase):
                 shutil.copyfile(TEMPLATES / 'foundry-shutdown.sh', expected_script)
             (root / 'doubles').write_text(DOUBLES)
             (root / 'patch').write_text(self.standalone if standalone else self.script)
+            (root / 'party-export').write_text(PARTY_DOUBLE)
+            (root / 'party-export').chmod(0o755)
             events = root / 'events'
             with events.open('a') as log, (root / 'run/foundry-stop.lock').open('a') as lock:
                 if scenario == 'busy':
@@ -135,12 +149,17 @@ class PatchTests(unittest.TestCase):
                 result = subprocess.run(
                     ['./bin/bash', 'patch'], cwd=root, timeout=5, stdout=log, stderr=log,
                     env={'PATH': './bin', 'TMPDIR': str(root), 'BASH_ENV': './doubles',
-                         'PROC_ROOT': './proc', 'scenario': scenario, 'host_os_release': 'latest'},
+                         'PROC_ROOT': './proc', 'PARTY_EXPORT': './party-export',
+                         'scenario': scenario, 'host_os_release': 'latest'},
                 )
             lines = events.read_text().splitlines()
             self.assertEqual(result.returncode, 0 if success else 1, lines)
             self.assertEqual(marker.exists(), (success and not standalone) or scenario == 'pending', lines)
             self.assertNotIn('private', events.read_text())
+            party = root / 'party'
+            self.assertEqual(party.read_text().splitlines() if party.exists() else [],
+                             ([] if STOP[1] not in lines else ['party world']) +
+                             (['party export demo-world'] if SYNC[-1] in lines and scenario != 'sync' else []))
             if standalone:
                 self.assertEqual(lines, expected)
                 self.assertEqual((root / 'run/foundry-stop.requested').exists(), success)
@@ -181,6 +200,9 @@ class PatchTests(unittest.TestCase):
 def offline_script(path):
     source = path.read_text().replace('/run/foundry-stop.', 'run/foundry-stop.')
     code = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('#'))
+    if code.count(PARTY) != 1:
+        sys.exit(f'Expected one party export path in {path.name}')
+    code = code.replace(PARTY, '')
     if any(part in code for part in ('/bin/', '/sbin/', '/proc/', '/run/')):
         sys.exit(f'Unexpected absolute path in {path.name}')
     return source

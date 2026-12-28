@@ -13,6 +13,8 @@ locals {
   proxy_apply_script = templatefile("${path.module}/templates/foundry-proxy-apply.sh.tftpl", {
     proxy_options = file("${path.module}/templates/foundry-proxy-options.py")
     user_sampler  = file("${path.module}/templates/foundry-users.py")
+    party_reader  = file("${path.module}/templates/foundry-party.cjs")
+    party_export  = local.party_export_script
     proxy_setup   = file("${path.module}/templates/foundry-proxy-setup.sh")
     cert_deploy   = file("${path.module}/templates/foundry-cert-deploy.sh")
   })
@@ -52,7 +54,7 @@ resource "aws_ssm_document" "shutdown" {
           fi
           (
           ${chomp(local.shutdown_script)}
-          ) || exit 1
+          ) 9>&- || exit 1
           : >/run/foundry-stop.requested || exit 1
         SCRIPT
         ]
@@ -118,11 +120,13 @@ resource "aws_ssm_document" "proxy_setup" {
           "templates/foundry-proxy-options.py" = "FOUNDRY_PROXY_OPTIONS"
           "templates/foundry-proxy-setup.sh"   = "FOUNDRY_PROXY_SETUP"
           "templates/foundry-users.py"         = "FOUNDRY_USERS"
+          "templates/foundry-party.cjs"        = "FOUNDRY_PARTY"
+          "templates/foundry-party-export.py"  = "FOUNDRY_PARTY_EXPORT"
           "templates/foundry-cert-deploy.sh"   = "FOUNDRY_CERT_DEPLOY"
         } :
         endswith(file("${path.module}/${script}"), "\n") && !can(regex("(?m)^${terminator}$", file("${path.module}/${script}")))
       ])
-      error_message = "Each script embedded in templates/foundry-proxy-apply.sh.tftpl must end with a newline and must not contain its own heredoc terminator (FOUNDRY_PROXY_OPTIONS, FOUNDRY_PROXY_SETUP, FOUNDRY_USERS or FOUNDRY_CERT_DEPLOY) on a line by itself."
+      error_message = "Each script embedded in templates/foundry-proxy-apply.sh.tftpl must end with a newline and must not contain its own heredoc terminator (FOUNDRY_PROXY_OPTIONS, FOUNDRY_PROXY_SETUP, FOUNDRY_USERS, FOUNDRY_PARTY, FOUNDRY_PARTY_EXPORT or FOUNDRY_CERT_DEPLOY) on a line by itself."
     }
   }
 }

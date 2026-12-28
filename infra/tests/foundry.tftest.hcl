@@ -169,7 +169,7 @@ run "host_role_is_least_privilege" {
   }
 
   assert {
-    condition = length(data.aws_iam_policy_document.host.statement) == 2 && anytrue([
+    condition = length(data.aws_iam_policy_document.host.statement) == 3 && anytrue([
       for s in data.aws_iam_policy_document.host.statement :
       s.actions == toset(["ec2:CreateTags"]) &&
       s.resources == toset(["arn:aws:ec2:us-west-2:793680745829:instance/*"]) &&
@@ -185,6 +185,27 @@ run "host_role_is_least_privilege" {
       ])
     ])
     error_message = "The host may publish only the users and world tags on its own Foundry instance."
+  }
+
+  assert {
+    condition = jsonencode([
+      for s in data.aws_iam_policy_document.host.statement : {
+        effect     = coalesce(s.effect, "Allow")
+        actions    = sort(s.actions)
+        resources  = sort(s.resources)
+        conditions = { for c in s.condition : c.variable => [c.test, sort(c.values)] }
+      } if anytrue([for a in s.actions : startswith(lower(a), "s3:")])
+      ]) == jsonencode([{
+        effect    = "Allow"
+        actions   = ["s3:DeleteObject", "s3:PutObject"]
+        resources = ["arn:aws:s3:::foundry-party-793680745829/exports/current/*"]
+        conditions = {
+          "ec2:SourceInstanceARN"    = ["ArnLike", ["arn:aws:ec2:us-west-2:793680745829:instance/*"]]
+          "aws:Ec2InstanceSourceVpc" = ["StringEquals", [data.aws_vpc.default.id]]
+          "aws:PrincipalTag/project" = ["StringEquals", ["foundry"]]
+        }
+    }])
+    error_message = "Only Foundry role credentials issued to EC2 in the host VPC, account and Region may write and delete exports/current/."
   }
 
   assert {
@@ -539,6 +560,8 @@ run "host_control_role_is_least_privilege" {
           proxy_options = file("templates/foundry-proxy-options.py")
           proxy_setup   = file("templates/foundry-proxy-setup.sh")
           user_sampler  = file("templates/foundry-users.py")
+          party_reader  = file("templates/foundry-party.cjs")
+          party_export  = replace(file("templates/foundry-party-export.py"), "@PARTY_BUCKET@", "foundry-party-793680745829")
           cert_deploy   = file("templates/foundry-cert-deploy.sh")
         })
       ] &&
@@ -639,6 +662,28 @@ run "host_installs_the_sampler" {
       ] : strcontains(file("templates/foundry-proxy-setup.sh"), "\n${line}\n")])
     )
     error_message = "First boot and Proxy must install the same sampler, with a runtime directory kept between runs, before enabling its unprivileged timer."
+  }
+}
+
+run "host_installs_the_party_export" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      for name, script in {
+        "foundry-party.cjs"    = file("templates/foundry-party.cjs")
+        "foundry-party-export" = replace(file("templates/foundry-party-export.py"), "@PARTY_BUCKET@", "foundry-party-793680745829")
+      } :
+      strcontains(local.user_data, "cat >/usr/local/sbin/${name} <<'${name == "foundry-party.cjs" ? "PARTY" : "PARTY_EXPORT"}'\n${script}") &&
+      strcontains(local.user_data, "\nchmod 0755 /usr/local/sbin/${name}\n") &&
+      strcontains(jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.runCommand[0], "install_script /usr/local/sbin/${name} <<'${name == "foundry-party.cjs" ? "FOUNDRY_PARTY" : "FOUNDRY_PARTY_EXPORT"}'\n${script}")
+    ])
+    error_message = "First boot and Proxy must install the same party reader and export, with the party bucket's name filled in."
+  }
+
+  assert {
+    condition     = strcontains(local.party_export_script, "\nBUCKET = 'foundry-party-793680745829'\n") && !strcontains(local.party_export_script, "@")
+    error_message = "The installed export must name the party bucket."
   }
 }
 
@@ -743,11 +788,11 @@ run "controller_names_carry_the_site_environment" {
         f.runtime == "provided.al2023" &&
         f.architectures == tolist(["arm64"]) &&
         f.handler == "bootstrap" &&
-        f.memory_size == 256 &&
+        f.memory_size == 768 &&
         f.timeout == 10
       )
     ])
-    error_message = "The zip from `task build` is one static arm64 binary named bootstrap for provided.al2023, with 256 MB and a 10 second timeout."
+    error_message = "Both controllers must run the arm64 bootstrap on provided.al2023 with 768 MB of memory and a 10-second timeout."
   }
 
   assert {
@@ -809,9 +854,12 @@ run "controller_role_is_least_privilege" {
         "ec2:StartInstances",
         "ssm:SendCommand",
         "ec2:CreateTags",
-      ]) && length(d.statement) == 5
+        "s3:ListBucket",
+        "s3:GetObject",
+        "s3:PutObject",
+      ]) && length(d.statement) == 8
     ])
-    error_message = "The controller role grants exactly its log writes, the three reads, ec2:StartInstances, ssm:SendCommand and ec2:CreateTags: no EC2 stop, no parameter reads and no command listing."
+    error_message = "The controller role grants exactly its log writes, the three reads, ec2:StartInstances, ssm:SendCommand, ec2:CreateTags and the party exports: no EC2 stop, no parameter reads, no command listing and no S3 delete."
   }
 
   assert {
@@ -831,6 +879,39 @@ run "controller_role_is_least_privilege" {
       )
     ])
     error_message = "The controller may tag only the Foundry host, and only with the two stop tags and the idle timer."
+  }
+
+  assert {
+    condition = alltrue([
+      for d in data.aws_iam_policy_document.controller : jsonencode([
+        for s in d.statement : {
+          effect     = coalesce(s.effect, "Allow")
+          actions    = sort(s.actions)
+          resources  = sort(s.resources)
+          conditions = [for c in s.condition : [c.test, c.variable, c.values]]
+        } if anytrue([for a in s.actions : startswith(a, "s3:")])
+        ]) == jsonencode([
+        {
+          effect     = "Allow"
+          actions    = ["s3:ListBucket"]
+          resources  = ["arn:aws:s3:::foundry-party-793680745829"]
+          conditions = [["StringLike", "s3:prefix", ["exports/*"]]]
+        },
+        {
+          effect     = "Allow"
+          actions    = ["s3:GetObject"]
+          resources  = ["arn:aws:s3:::foundry-party-793680745829/exports/*"]
+          conditions = []
+        },
+        {
+          effect     = "Allow"
+          actions    = ["s3:PutObject"]
+          resources  = ["arn:aws:s3:::foundry-party-793680745829/exports/small/*"]
+          conditions = []
+        },
+      ])
+    ])
+    error_message = "Each controller may list and read only exports/ in the party bucket, and write only under exports/small/, never the current export."
   }
 
   assert {
@@ -901,9 +982,10 @@ run "controller_watches_the_host" {
         FOUNDRY_INSTANCE_ID   = "i-0123456789abcdef0"
         FOUNDRY_HTTPS_URL     = "https://foundry.craigdevjohnson.com/join"
         FOUNDRY_SITE_ROLE_ARN = "arn:aws:iam::793680745829:role/site-${environment}-server"
+        FOUNDRY_PARTY_BUCKET  = "foundry-party-793680745829"
       })
     ])
-    error_message = "The controller gets the Region, the host's instance ID, Foundry's /join page and its own environment's site role, and nothing else."
+    error_message = "The controller gets the Region, the host's instance ID, Foundry's /join page, its own environment's site role and the party bucket, and nothing else."
   }
 
   assert {
@@ -1014,7 +1096,7 @@ run "stop_document_shuts_foundry_down_then_powers_off" {
     condition = (
       strcontains(
         jsondecode(aws_ssm_document.stop.content).mainSteps[0].inputs.runCommand[0],
-        "if ! cat >\"$shutdown\" <<'FOUNDRY_SHUTDOWN_SCRIPT'\n${file("templates/foundry-shutdown.sh")}FOUNDRY_SHUTDOWN_SCRIPT\nthen\n  echo \"Could not write the shutdown script; leaving the host running\" >&2\n  exit 1\nfi\n\nif ! bash \"$shutdown\"; then\n  echo \"The shutdown failed; leaving the host running\" >&2\n  exit 1\nfi\n"
+        "if ! cat >\"$shutdown\" <<'FOUNDRY_SHUTDOWN_SCRIPT'\n${file("templates/foundry-shutdown.sh")}FOUNDRY_SHUTDOWN_SCRIPT\nthen\n  echo \"Could not write the shutdown script; leaving the host running\" >&2\n  exit 1\nfi\n\nif ! bash \"$shutdown\" 9>&-; then\n  echo \"The shutdown failed; leaving the host running\" >&2\n  exit 1\nfi\n"
       ) &&
       endswith(
         jsondecode(aws_ssm_document.stop.content).mainSteps[0].inputs.runCommand[0],

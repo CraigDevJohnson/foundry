@@ -3,6 +3,7 @@
 This is the controller's HTTP interface for The Lobby's Foundry Cabinet.
 It reports the host's status and starts and stops the host
 ([ADR 0006](adr/0006-the-lobby-starts-and-stops-the-host.md)).
+It also serves [party exports](#party-reads) while the host is off.
 The same function runs the scheduled [idle check](#the-idle-check), which has
 no route here.
 `task host:start`, `task host:stop` and the Host control workflow
@@ -24,8 +25,8 @@ that environment's site role, `site-<env>-server`. The site signs each request
 an unsigned request gets `403` from AWS and never reaches the controller.
 
 The Lobby signs Members in and checks [their grants](../CONTEXT.md#operator)
-before calling the controller. The player page (`/foundry`) and Foundry Admin
-(`/foundry/admin`) both read status. Only Foundry Admin offers start and stop.
+before calling the controller. The status card on `/foundry` offers
+start and stop only to Members with `foundry-admin`.
 The controller does not check Member grants.
 
 The site names the Member in the `X-Lobby-Member` header. Reads ignore it
@@ -175,9 +176,10 @@ host. Other callers that reach the handler, including the local listener,
 get `404` with `{"code":"not_found"}`. Request headers cannot grant access.
 
 The Lobby checks the Member's `foundry-admin` grant before calling this
-route. Its player page calls `GET /server` even for an admin. Player and
-change responses omit both `checks.users` and `idle_stop_at`. The controller
-keeps the count and both world fields out of its logs.
+route. The status card uses `GET /admin/server` for admins and
+`GET /server` for other players. Player and change responses omit both
+`checks.users` and `idle_stop_at`. The controller keeps the count and both
+world fields out of its logs.
 
 The [host sampler](operations.md#connected-users) checks for a non-negative
 JSON integer up to `9007199254740991`, the largest safe integer in JavaScript.
@@ -187,6 +189,102 @@ the observation finishes. It also omits missing or invalid readings. The
 count never changes `state` or adds a request to the six-second observation.
 The same tag can hold the last time the sampler saw somebody connected. Only
 the idle timer uses that time, and no answer or log line gives it.
+
+## Party reads
+
+Only the configured site's role session can read these routes. As on
+[`GET /admin/server`](#get-adminserver), the controller checks the caller
+that the Function URL verified. Other callers that reach the handler,
+including the local listener, get `404` with `{"code":"not_found"}` before
+any S3 call. A request header cannot grant access. The Lobby checks the
+Member's access to the group when it integrates these routes.
+
+Both controllers use the same [private exports](../infra/README.md#party-storage).
+A read works whether the host is on or off. It never observes, starts or
+stops the host. A store failure returns `503` with `{"code":"unavailable"}`.
+No response includes a bucket, object key, provider error, original portrait,
+file name, world title, ownership, user or Foundry actor ID. Logs use
+route patterns and omit the party data, world ID and export ID.
+
+The site waits five seconds. The controller gives S3 reads four seconds.
+Decoding a large portrait can take longer. Saving the JPEG has its own
+one-second limit. If only the save fails, the controller can still serve
+the JPEG after checking that the export is current. If the read deadline
+has passed, the handler returns `503`. A later request can reuse the JPEG
+only if the save finished.
+
+[Lambda's ten-second limit](../infra/controller.tf) applies to the whole
+invocation. If it ends the invocation before the save, the caller can get
+a function error and the next read starts from the original again. That
+can repeat and trigger the [controller alarm](operations.md#alerts).
+Each successful shutdown export has a new ID, so even an unchanged
+picture needs a fresh resize on the first read after each publication.
+
+### `GET /parties`
+
+`200` with `{"worlds":["test-world"]}`. Each entry is a [world ID](#the-open-world)
+with a current export, including an export of an empty Party sheet.
+An empty store returns `{"worlds":[]}`.
+
+### `GET /parties/{world}`
+
+`200` with the last complete export for that world. This example uses
+invented characters.
+
+```json
+{
+  "export": "c9491f50-391f-46e9-a955-8577665723e2",
+  "exported_at": "2026-12-28T19:05:00Z",
+  "members": [
+    {
+      "id": "m1",
+      "name": "Skylark",
+      "summary": "Level 5 dwarf cleric",
+      "portrait": true,
+      "companions": [{"id": "m1c1", "name": "Reed", "portrait": false}]
+    }
+  ]
+}
+```
+
+- `world` has 1 to 64 lowercase ASCII letters, digits or hyphens. The
+  first character is a letter or digit. An invalid world or a world with
+  no export returns `404` with `{"code":"no_party"}`.
+- `export` changes on each publication. It contains 1 to 40 ASCII letters,
+  digits or hyphens. `exported_at` is the UTC export time in
+  RFC 3339 format.
+- `members` follows Party sheet order and holds up to 12 characters.
+  An empty party has `"members":[]`. Each member has a `companions`
+  array with zero to four entries. IDs run from `m1` to `m12` and
+  from `m1c1` to `m1c4` for the first member's companions. They are
+  meaningful only within this export.
+- Each name has 1 to 80 characters. Names and summaries omit control
+  characters and line breaks. A summary uses at most 80 characters.
+  The summary has the form `Level 5 dwarf cleric`, with the ancestry and
+  class in lowercase. If any part is unavailable, the member has no
+  `summary` field. Companions never have one.
+- `portrait` says whether the export contains a candidate image.
+  Use the portrait route for the actual JPEG. A file with a valid
+  signature can still fail to decode.
+
+### `GET /parties/{world}/{export}/portraits/{id}`
+
+`200` with `Content-Type: image/jpeg`. The body is a 384 by 384 pixel
+JPEG with no metadata and at most 100,000 bytes. The controller crops a
+tall image at the top center and a wide one at the center. On first read
+it decodes one private original, makes the JPEG and caches it. The
+Lambda adapter base64-encodes the binary response for the Function URL.
+The HTTP client receives JPEG bytes.
+
+The controller checks dimensions before decoding. Each side can have at
+most 16,384 pixels. The pixel budget is 16,777,216 pixels, halved for
+16-bit RGBA PNGs and progressive JPEGs to leave room for decoding on
+Lambda. A picture outside those limits is treated as missing.
+
+An invalid path component, a missing party, an older export, an unknown
+member or companion, or a missing or invalid picture returns `404`
+with `{"code":"no_portrait"}`. The controller verifies that the requested
+export is current even when it already has a cached JPEG.
 
 ## `POST /server/start`
 
@@ -340,7 +438,7 @@ stop refused for its missing confirmation is logged too, with the outcome
 - An unknown path answers `404` with `{"code": "not_found"}`.
 - A known path asked with another method answers `405` with
   `{"code": "method_not_allowed"}` and an `Allow` header: `GET, HEAD` for
-  `/server`, `/admin/server` and `/healthz`, `POST` for `/server/start` and `/server/stop`.
+  `/server`, `/admin/server`, the party routes and `/healthz`, `POST` for `/server/start` and `/server/stop`.
   `HEAD` is answered like `GET`, without the body.
 
 Every answer carries `Cache-Control: no-store`, and every JSON body
@@ -415,6 +513,12 @@ Every request also writes a `request` line with the method, the route
 pattern (never the path), the status code and the time taken. No line carries
 a header or a body, and only a start or stop line carries the Member.
 
+Party warnings use the message `party` and a fixed `outcome`.
+`invalid_export` means the footer or its layout failed validation.
+`unavailable` means the controller could not complete a read.
+`portrait_unusable` means it could not make a safe JPEG from the original.
+`portrait_not_kept` means the cache write failed.
+
 For a failed start or stop (`failed`) and a sent stop that the controller
 could not record (`sent_not_recorded`), the same line includes one
 [embedded metric](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Specification.html).
@@ -439,7 +543,8 @@ The first three settings are required:
 | `FOUNDRY_AWS_REGION` | `us-west-2` |
 | `FOUNDRY_INSTANCE_ID` | The host's instance ID, from `aws_instance.host`, so a rebuild updates it |
 | `FOUNDRY_HTTPS_URL` | `https://foundry.craigdevjohnson.com/join` |
-| `FOUNDRY_SITE_ROLE_ARN` | `arn:aws:iam::<account>:role/site-<env>-server`, the environment's site role. Optional: unset, no caller's Member is logged |
+| `FOUNDRY_SITE_ROLE_ARN` | `arn:aws:iam::<account>:role/site-<env>-server`, the environment's site role. If unset, admin and party reads are refused and the controller logs no Member. |
+| `FOUNDRY_PARTY_BUCKET` | `foundry-party-<account-id>`, shared by both controllers. If unset, the party routes return `404 not_found`. |
 
 The URL must be exactly `https://host[:port]/join`, with no credentials, query
 or fragment, and the role an IAM role ARN. A missing or invalid setting stops
@@ -455,6 +560,10 @@ start it, `ssm:SendCommand` on the host and the `foundry-stop` document and
 `ec2:CreateTags` on the host for its two stop tags to stop it and for the
 `foundry:idle-since` timer, and its own log group. It can't call `ec2:StopInstances` or send any other
 command.
+
+Party reads need `s3:ListBucket` with a prefix under `exports/` and
+`s3:GetObject` there. The only write is `s3:PutObject` under
+`exports/small/` for a resized portrait.
 
 ## Running it locally
 

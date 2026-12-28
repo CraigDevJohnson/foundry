@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,11 +24,14 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/smithy-go/logging"
 
 	"github.com/CraigDevJohnson/foundry/internal/api"
 	"github.com/CraigDevJohnson/foundry/internal/control"
 	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
+	"github.com/CraigDevJohnson/foundry/internal/party"
 	"github.com/CraigDevJohnson/foundry/internal/status"
 )
 
@@ -78,6 +83,8 @@ func function(serve func(context.Context, events.LambdaFunctionURLRequest) (even
 	}
 }
 
+var bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
+
 // newHandler reads the configuration and builds the controller. It makes no AWS
 // call: credentials are resolved on the first observation.
 func newHandler(ctx context.Context, getenv func(string) string, log *slog.Logger) (*api.Handler, error) {
@@ -88,6 +95,10 @@ func newHandler(ctx context.Context, getenv func(string) string, log *slog.Logge
 	site, err := api.SiteSession(getenv("FOUNDRY_SITE_ROLE_ARN"))
 	if err != nil {
 		return nil, err
+	}
+	partyBucket := getenv("FOUNDRY_PARTY_BUCKET")
+	if partyBucket != "" && !bucketPattern.MatchString(partyBucket) {
+		return nil, errors.New("FOUNDRY_PARTY_BUCKET must be an S3 bucket name without dots")
 	}
 	awsConfig, err := config.LoadDefaultConfig(ctx, config.WithRegion(target.Region), config.WithRetryMaxAttempts(2))
 	if err != nil {
@@ -103,10 +114,19 @@ func newHandler(ctx context.Context, getenv func(string) string, log *slog.Logge
 		Commands: ssmClient,
 	}
 	change := &control.Service{InstanceID: target.InstanceID, EC2: ec2Client, SSM: ssmClient}
-	return &api.Handler{
+	handler := &api.Handler{
 		Status: service, Change: change, JoinURL: target.HTTPSURL,
 		SiteSession: site, FunctionName: getenv("AWS_LAMBDA_FUNCTION_NAME"), Log: log,
-	}, nil
+	}
+	if partyBucket != "" {
+		handler.Party = &party.Store{Bucket: partyBucket, Log: log, S3: s3.NewFromConfig(awsConfig, func(o *s3.Options) {
+			// A stand-in named by AWS_ENDPOINT_URL has no host name per bucket.
+			o.UsePathStyle = o.BaseEndpoint != nil
+			// The SDK otherwise writes its own lines about each read.
+			o.Logger = logging.Nop{}
+		})}
+	}
+	return handler, nil
 }
 
 // localOnly guards the local listener, which acts with the developer's own AWS

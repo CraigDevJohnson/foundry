@@ -63,7 +63,7 @@ then
   exit 1
 fi
 
-if ! bash "$shutdown"; then
+if ! bash "$shutdown" 9>&-; then
   echo "The shutdown failed; leaving the host running" >&2
   exit 1
 fi
