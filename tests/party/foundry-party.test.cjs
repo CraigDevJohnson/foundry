@@ -10,7 +10,6 @@ const { ClassicLevel } = require('classic-level');
 
 const {
   MAX_MEMBERS,
-  MAX_PORTRAIT_BYTES,
   PartyExtractError,
   extractParty,
 } = require('../../infra/templates/foundry-party.cjs');
@@ -310,7 +309,6 @@ test('never opens or writes the live LevelDB folder even when read-only or locke
     itemEntry('a1', 'i2', { type: 'class', name: 'Fighter' }),
   ]);
 
-  // First prove opening works while a separate ClassicLevel holds the live LOCK.
   const liveDb = new ClassicLevel(actorsDir, { keyEncoding: 'utf8', valueEncoding: 'utf8' });
   await liveDb.open();
   t.after(async () => {
@@ -327,7 +325,6 @@ test('never opens or writes the live LevelDB folder even when read-only or locke
   assert.equal(whileLocked[0].summary, 'Level 3 human fighter');
   await liveDb.close();
 
-  // Next lock down live actorsDir to read-only so any direct LevelDB open would fail with EACCES.
   const liveFiles = fs.readdirSync(actorsDir);
   for (const name of liveFiles) {
     fs.chmodSync(path.join(actorsDir, name), 0o444);
@@ -426,54 +423,34 @@ test('enforces limits (12 members, 4 companions, 80-char text) and summary rules
   const partyMembers = [];
   const entries = [];
 
-  // Put an eidolon early on the sheet so it does not consume one of the 12 member slots.
-  partyMembers.push({ uuid: 'Actor.eid01' });
+  partyMembers.push({ uuid: 'Actor.eid01' }, { uuid: 'Actor.blankMem' });
   entries.push(actorEntry('eid01', {
     type: 'character',
     name: 'SheetCompanion',
     flags: { 'pf2e-eidolon-helper': { summoner: 'mem01' } },
   }));
-
-  // Empty-name member must be left out and not consume a slot.
-  partyMembers.push({ uuid: 'Actor.blankMem' });
   entries.push(actorEntry('blankMem', { type: 'character', name: ' \r\n\x00 ' }));
 
+  const cases = [
+    ['😀'.repeat(85), 0, ['Gnome'], 'Bard'],
+    ['A'.repeat(79) + ' BCDE', 12, ['VeryLongAncestry'.repeat(3)], 'VeryLongClass'.repeat(3)],
+    ['Wrong type', '5', ['Elf'], 'Wizard'],
+    ['Fractional level', 4.5, ['Elf'], 'Wizard'],
+    ['Negative level', -1, ['Elf'], 'Wizard'],
+    ['Two ancestries', 3, ['Elf', 'Dwarf'], 'Monk'],
+    ['No class', 3, ['Orc']],
+  ];
   for (let i = 1; i <= 15; i++) {
-    const id = `mem${String(i).padStart(2, '0')}`;
-    partyMembers.push({ uuid: `Actor.${id}` });
-    entries.push(actorEntry(id, {
-      type: 'character',
-      name: i === 1 ? '😀'.repeat(85) : i === 2 ? 'A'.repeat(79) + ' BCDE' : `Hero ${i}`,
-      system: {
-        details: {
-          level: {
-            value: i === 1 ? 0 : i === 2 ? 12 : i === 3 ? '5' : i === 4 ? 4.5 : i === 5 ? -1 : 3,
-          },
-        },
-      },
-    }));
-    if (i === 1) {
-      entries.push(itemEntry(id, 'a', { type: 'ancestry', name: 'Gnome' }));
-      entries.push(itemEntry(id, 'c', { type: 'class', name: 'Bard' }));
-    } else if (i === 2) {
-      entries.push(itemEntry(id, 'a', { type: 'ancestry', name: 'VeryLongAncestry'.repeat(3) }));
-      entries.push(itemEntry(id, 'c', { type: 'class', name: 'VeryLongClass'.repeat(3) }));
-    } else if (i === 3 || i === 4 || i === 5) {
-      // Invalid level types: summary must be omitted.
-      entries.push(itemEntry(id, 'a', { type: 'ancestry', name: 'Elf' }));
-      entries.push(itemEntry(id, 'c', { type: 'class', name: 'Wizard' }));
-    } else if (i === 6) {
-      // Duplicate ancestry items: ambiguous, omit summary.
-      entries.push(itemEntry(id, 'a1', { type: 'ancestry', name: 'Elf' }));
-      entries.push(itemEntry(id, 'a2', { type: 'ancestry', name: 'Dwarf' }));
-      entries.push(itemEntry(id, 'c1', { type: 'class', name: 'Monk' }));
-    } else if (i === 7) {
-      // Missing class: omit summary.
-      entries.push(itemEntry(id, 'a1', { type: 'ancestry', name: 'Orc' }));
+    const id = 'mem' + String(i).padStart(2, '0');
+    partyMembers.push({ uuid: 'Actor.' + id });
+    const [name, level, ancestries, cls] = cases[i - 1] ?? ['Hero ' + i, 3, []];
+    entries.push(actorEntry(id, { type: 'character', name, system: { details: { level: { value: level } } } }));
+    for (const [index, ancestry] of ancestries.entries()) {
+      entries.push(itemEntry(id, 'a' + index, { type: 'ancestry', name: ancestry }));
     }
+    if (cls) entries.push(itemEntry(id, 'c', { type: 'class', name: cls }));
   }
 
-  // 5 off-sheet familiars + 1 on-sheet eidolon = 6 companions for mem01 -> capped at 4.
   for (const name of ['Zephyr', 'Alpha', 'Delta', 'Beta', 'Gamma']) {
     entries.push(actorEntry(`fam_${name}`, {
       type: 'familiar',
@@ -512,12 +489,10 @@ test('enforces limits (12 members, 4 companions, 80-char text) and summary rules
     ],
   );
 
-  // Member 2: name truncated cleanly without trailing space; summary truncated to 80 chars.
   assert.equal(members[1].name, 'A'.repeat(79));
   assert.equal(Array.from(members[1].summary).length, 80);
   assert.ok(members[1].summary.startsWith('Level 12 verylongancestry'));
 
-  // Members 3..7: bad level, ambiguous items, or missing class -> no summary key.
   for (let idx = 2; idx <= 6; idx++) {
     assert.equal('summary' in members[idx], false, `member ${idx + 1} should have no summary`);
   }
@@ -583,12 +558,12 @@ test('enforces portrait path, symlink, format, and 12 MB size boundaries', async
     writeFile(dataRoot, 'worlds/portrait-guards/empty.png', Buffer.alloc(0));
 
     if (slice.some(([id]) => id === 'validExact12MB')) {
-      const exact12 = Buffer.alloc(MAX_PORTRAIT_BYTES);
+      const exact12 = Buffer.alloc(12_000_000);
       validPng.copy(exact12);
       writeFile(dataRoot, 'worlds/portrait-guards/exact-12mb.png', exact12);
     }
     if (slice.some(([id]) => id === 'over12MB')) {
-      const over12 = Buffer.alloc(MAX_PORTRAIT_BYTES + 1);
+      const over12 = Buffer.alloc(12_000_001);
       validPng.copy(over12);
       writeFile(dataRoot, 'worlds/portrait-guards/over-12mb.png', over12);
     }

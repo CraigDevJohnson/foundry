@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
@@ -135,75 +136,59 @@ func assertRGBClose(t *testing.T, img image.Image, x, y int, wantR, wantG, wantB
 	}
 }
 
+func rendered(t *testing.T, src []byte) image.Image {
+	t.Helper()
+	data, err := RenderPortrait(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > 100_000 {
+		t.Fatalf("JPEG has %d bytes", len(data))
+	}
+	if err = ValidatePortrait(data); err != nil {
+		t.Fatal(err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img.Bounds() != image.Rect(0, 0, 384, 384) {
+		t.Fatalf("unexpected JPEG bounds %v", img.Bounds())
+	}
+	return img
+}
+
 func TestRenderPortraitCropsTallTopCenterAndWideCenter(t *testing.T) {
-	// Tall 300x600: top half red, bottom half blue -> top-center crop must keep red only.
+	red := image.NewUniform(color.RGBA{R: 255, A: 255})
+	green := image.NewUniform(color.RGBA{G: 255, A: 255})
+	blue := image.NewUniform(color.RGBA{B: 255, A: 255})
 	tall := image.NewNRGBA(image.Rect(0, 0, 300, 600))
-	for y := 0; y < 600; y++ {
-		c := color.NRGBA{R: 255, G: 0, B: 0, A: 255}
-		if y >= 300 {
-			c = color.NRGBA{R: 0, G: 0, B: 255, A: 255}
-		}
-		for x := 0; x < 300; x++ {
-			tall.SetNRGBA(x, y, c)
-		}
-	}
-
-	// Wide 600x200: left red, middle green, right blue -> center crop must keep green only.
+	draw.Draw(tall, image.Rect(0, 0, 300, 300), red, image.Point{}, draw.Src)
+	draw.Draw(tall, image.Rect(0, 300, 300, 600), blue, image.Point{}, draw.Src)
 	wide := image.NewNRGBA(image.Rect(0, 0, 600, 200))
-	for y := 0; y < 200; y++ {
-		for x := 0; x < 600; x++ {
-			c := color.NRGBA{R: 255, G: 0, B: 0, A: 255}
-			if x >= 200 && x < 400 {
-				c = color.NRGBA{R: 0, G: 255, B: 0, A: 255}
-			} else if x >= 400 {
-				c = color.NRGBA{R: 0, G: 0, B: 255, A: 255}
-			}
-			wide.SetNRGBA(x, y, c)
-		}
+	for i, swatch := range []*image.Uniform{red, green, blue} {
+		draw.Draw(wide, image.Rect(i*200, 0, (i+1)*200, 200), swatch, image.Point{}, draw.Src)
 	}
-
-	formats := []struct {
-		name      string
-		tallBytes []byte
-		wideBytes []byte
+	for _, tc := range []struct {
+		name       string
+		tall, wide []byte
 	}{
 		{"png", mustEncodePNG(t, tall), mustEncodePNG(t, wide)},
 		{"jpeg", mustEncodeJPEG(t, tall, 95), mustEncodeJPEG(t, wide, 95)},
-		{"webp", webpDrawing(t, "UklGRiAAAABXRUJQVlA4TBMAAAAvA8ABAA8Q87//8x8O5iGi//EAAA=="), webpDrawing(t, "UklGRjAAAABXRUJQVlA4TCQAAAAvC8AAABcgEEjaH3qN+RcQFPk/2vwHXwoEAoRJk0I1RPQ/kgE=")},
-	}
-
-	for _, tc := range formats {
+		{"webp",
+			webpDrawing(t, "UklGRiAAAABXRUJQVlA4TBMAAAAvA8ABAA8Q87//8x8O5iGi//EAAA=="),
+			webpDrawing(t, "UklGRjAAAABXRUJQVlA4TCQAAAAvC8AAABcgEEjaH3qN+RcQFPk/2vwHXwoEAoRJk0I1RPQ/kgE=")},
+	} {
 		t.Run(tc.name+"/tall", func(t *testing.T) {
-			out, err := RenderPortrait(tc.tallBytes)
-			if err != nil {
-				t.Fatalf("RenderPortrait(%s tall): %v", tc.name, err)
-			}
-			if err := ValidatePortrait(out); err != nil {
-				t.Fatalf("ValidatePortrait(%s tall): %v", tc.name, err)
-			}
-			decoded, err := jpeg.Decode(bytes.NewReader(out))
-			if err != nil {
-				t.Fatalf("jpeg.Decode: %v", err)
-			}
-			for _, pt := range [][2]int{{10, 10}, {192, 192}, {192, 370}, {370, 370}} {
-				assertRGBClose(t, decoded, pt[0], pt[1], 255, 0, 0)
+			got := rendered(t, tc.tall)
+			for _, y := range []int{10, 192, 370} {
+				assertRGBClose(t, got, 192, y, 255, 0, 0)
 			}
 		})
-
 		t.Run(tc.name+"/wide", func(t *testing.T) {
-			out, err := RenderPortrait(tc.wideBytes)
-			if err != nil {
-				t.Fatalf("RenderPortrait(%s wide): %v", tc.name, err)
-			}
-			if err := ValidatePortrait(out); err != nil {
-				t.Fatalf("ValidatePortrait(%s wide): %v", tc.name, err)
-			}
-			decoded, err := jpeg.Decode(bytes.NewReader(out))
-			if err != nil {
-				t.Fatalf("jpeg.Decode: %v", err)
-			}
-			for _, pt := range [][2]int{{10, 192}, {192, 192}, {370, 192}} {
-				assertRGBClose(t, decoded, pt[0], pt[1], 0, 255, 0)
+			got := rendered(t, tc.wide)
+			for _, x := range []int{10, 192, 370} {
+				assertRGBClose(t, got, x, 192, 0, 255, 0)
 			}
 		})
 	}
@@ -227,45 +212,20 @@ func TestRenderPortraitHandlesSquareQuadrantsAlphaAnd16BitPNG(t *testing.T) {
 		}
 	}
 
-	out, err := RenderPortrait(mustEncodePNG(t, sq))
-	if err != nil {
-		t.Fatalf("RenderPortrait(square): %v", err)
-	}
-	if err := ValidatePortrait(out); err != nil {
-		t.Fatalf("ValidatePortrait(square): %v", err)
-	}
-	decoded, err := jpeg.Decode(bytes.NewReader(out))
-	if err != nil {
-		t.Fatalf("jpeg.Decode: %v", err)
-	}
+	decoded := rendered(t, mustEncodePNG(t, sq))
 	assertRGBClose(t, decoded, 96, 96, 220, 20, 20)
 	assertRGBClose(t, decoded, 288, 96, 20, 210, 20)
 	assertRGBClose(t, decoded, 96, 288, 20, 20, 220)
 	assertRGBClose(t, decoded, 288, 288, 0, 0, 0)
 
-	// 16-bit NRGBA64 PNG inside memory budget succeeds.
 	img16 := image.NewNRGBA64(image.Rect(0, 0, 64, 64))
-	for y := 0; y < 64; y++ {
-		for x := 0; x < 64; x++ {
-			img16.SetNRGBA64(x, y, color.NRGBA64{R: 0xFFFF, G: 0x8000, B: 0, A: 0xFFFF})
-		}
-	}
-	out16, err := RenderPortrait(mustEncodePNG(t, img16))
-	if err != nil {
-		t.Fatalf("RenderPortrait(16-bit PNG): %v", err)
-	}
-	if err := ValidatePortrait(out16); err != nil {
-		t.Fatalf("ValidatePortrait(16-bit PNG): %v", err)
-	}
+	draw.Draw(img16, img16.Bounds(), image.NewUniform(color.NRGBA64{R: 65535, G: 32768, A: 65535}), image.Point{}, draw.Src)
+	assertRGBClose(t, rendered(t, mustEncodePNG(t, img16)), 192, 192, 255, 128, 0)
+}
 
-	lossyWebP := webpDrawing(t, "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoEAAQAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=")
-	outVP8, err := RenderPortrait(lossyWebP)
-	if err != nil {
-		t.Fatalf("RenderPortrait(lossy VP8 WebP): %v", err)
-	}
-	if err := ValidatePortrait(outVP8); err != nil {
-		t.Fatalf("ValidatePortrait(lossy VP8 WebP): %v", err)
-	}
+func TestRenderLossyWebP(t *testing.T) {
+	red := webpDrawing(t, "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoEAAQAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=")
+	assertRGBClose(t, rendered(t, red), 192, 192, 255, 0, 0)
 }
 
 func TestRenderPortraitStripsMetadataFromAllFormats(t *testing.T) {
@@ -347,41 +307,23 @@ func TestRenderPortraitFitsNoisyInputWithin100000Bytes(t *testing.T) {
 }
 
 func TestRenderPortraitEnforcesInputAndDecodedMemoryLimits(t *testing.T) {
-	// Over MaxOriginalBytes (12 MB + 1 byte) rejected before decode.
-	oversized := make([]byte, MaxOriginalBytes+1)
-	copy(oversized, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
-	if _, err := RenderPortrait(oversized); !errors.Is(err, ErrPortraitTooLarge) {
-		t.Fatalf("oversized original: got %v, want %v", err, ErrPortraitTooLarge)
-	}
-
-	// 10000x10000 8-bit RGBA PNG decompression bomb (400 MiB decoded) rejected before decode.
-	bombRGBA := buildPNGHeaderOnly(10000, 10000, 8, 6)
-	if _, err := RenderPortrait(bombRGBA); !errors.Is(err, ErrPortraitTooLarge) {
-		t.Fatalf("10000x10000 bomb: got %v, want %v", err, ErrPortraitTooLarge)
-	}
-
-	// 3000x3000 16-bit RGBA64 PNG (72 MiB decoded > 64 MiB limit) rejected before decode.
-	bomb16Bit := buildPNGHeaderOnly(3000, 3000, 16, 6)
-	if _, err := RenderPortrait(bomb16Bit); !errors.Is(err, ErrPortraitTooLarge) {
-		t.Fatalf("16-bit bomb: got %v, want %v", err, ErrPortraitTooLarge)
-	}
-
-	// Dimension > maxOriginalDim rejected even when total pixels are small.
-	skinnyBomb := buildPNGHeaderOnly(maxOriginalDim+1, 2, 8, 6)
-	if _, err := RenderPortrait(skinnyBomb); !errors.Is(err, ErrPortraitTooLarge) {
-		t.Fatalf("skinny dimension bomb: got %v, want %v", err, ErrPortraitTooLarge)
-	}
-
-	// JPEG and WebP pixel bombs are also rejected before decode.
-	if _, err := RenderPortrait(buildJPEGHeaderOnly(t, 10000, 10000)); !errors.Is(err, ErrPortraitTooLarge) {
-		t.Fatalf("jpeg bomb: got %v, want %v", err, ErrPortraitTooLarge)
-	}
+	oversized := make([]byte, 12_000_001)
+	copy(oversized, mustEncodePNG(t, image.NewRGBA(image.Rect(0, 0, 2, 2))))
 	progressive := bytes.Replace(buildJPEGHeaderOnly(t, 4000, 3000), []byte{0xff, 0xc0}, []byte{0xff, 0xc2}, 1)
-	if _, err := RenderPortrait(progressive); !errors.Is(err, ErrPortraitTooLarge) {
-		t.Fatalf("large progressive JPEG: got %v, want %v", err, ErrPortraitTooLarge)
-	}
-	if _, err := RenderPortrait(buildWebPVp8xHeaderOnly(10000, 10000)); !errors.Is(err, ErrPortraitTooLarge) {
-		t.Fatalf("webp bomb: got %v, want %v", err, ErrPortraitTooLarge)
+	for name, raw := range map[string][]byte{
+		"over 12 MB":       oversized,
+		"PNG":              buildPNGHeaderOnly(10000, 10000, 8, 6),
+		"16-bit PNG":       buildPNGHeaderOnly(3000, 3000, 16, 6),
+		"too wide":         buildPNGHeaderOnly(16385, 2, 8, 6),
+		"JPEG":             buildJPEGHeaderOnly(t, 10000, 10000),
+		"progressive JPEG": progressive,
+		"WebP":             buildWebPVp8xHeaderOnly(10000, 10000),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := RenderPortrait(raw); !errors.Is(err, ErrPortraitTooLarge) {
+				t.Fatalf("got %v, want %v", err, ErrPortraitTooLarge)
+			}
+		})
 	}
 }
 
