@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- Both [status routes](docs/status-api.md#the-open-world) can now say when
+  Foundry is on with no game open. The optional `checks.no_world` flag lets
+  The Lobby hide the join link without changing `ready` or `join_url` (#108).
 - A host with no world open now [stops by itself](docs/operations.md#idle-stop)
   after 60 minutes. Foundry answers its join page with 200 then, so the idle
   check read such a host as one it couldn't tell about and never stopped it. It

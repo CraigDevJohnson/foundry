@@ -457,9 +457,10 @@ damaged, the tag has no last time and the count works as before.
 | `unknown` | The read failed or exceeded the same limits, `active` is neither `true` nor `false`, or a world is open and its ID is missing or malformed. |
 
 An ID is 1 to 64 lowercase letters, digits and hyphens, and starts with a letter
-or a digit. Both [status routes](status-api.md#the-open-world) report it. The
-[idle stop](#idle-stop) counts the form with no ID as idle, and ignores the
-other two.
+or a digit. On a ready host both [status routes](status-api.md#the-open-world)
+report a fresh ID as `checks.world`. A fresh timestamp followed by an empty
+ID sets `checks.no_world` on a ready host and counts as idle for the
+[idle stop](#idle-stop) unless a fresh count shows somebody connected.
 
 To enable this on an existing host, follow these steps in order.
 
@@ -497,9 +498,9 @@ in that order.
 - **Step 3 comes after step 2** because **proxy** installs the sampler that the
   last Deploy put in its document. Run earlier, it installs the old sampler
   again and does no harm.
-- **Between steps 2 and 3 everything works as before.** The new controllers leave
-  `checks.world` out until the host writes the tag. An older controller ignores
-  the tag.
+- **Between steps 2 and 3 everything works as before.** Both world fields
+  stay absent until the host writes the tag. An older controller can ignore
+  the tag or report only the ID.
 
 To check it, read the tag with a world open and again with none. Keep the output
 out of shared logs:

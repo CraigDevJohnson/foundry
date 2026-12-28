@@ -66,8 +66,13 @@ holds it.
   `false` as no open world. A missing field or any other value is `unknown`, so
   an update that renamed the field can't make the tag say that the host is empty
   while people play. The check then can't tell, as before #106, and the
-  `foundry-idle-check-failed` alarm fires. What this host sends with no world
-  open is read when the change is rolled out
-  ([operations](../operations.md#idle-stop)).
+  `foundry-idle-check-failed` alarm fires. The [live check for #106](https://github.com/CraigDevJohnson/foundry/issues/106#issuecomment-8102420276)
+  confirmed the empty ID in setup and the idle stop.
 - After a switch of worlds, the answer can name the earlier world for up to 30
   seconds.
+- For [#108](https://github.com/CraigDevJohnson/foundry/issues/108), the
+  controller also reports a fresh observation of no open world as
+  `checks.no_world` on both status reads of a `ready` host. A fresh positive
+  count overrides it. This keeps the six states and required join address
+  that The Lobby validates. The Lobby would treat an unfamiliar state or
+  missing address as a failed check and could still offer its fallback link.

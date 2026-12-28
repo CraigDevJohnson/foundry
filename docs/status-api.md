@@ -1,8 +1,8 @@
 # Status API
 
-The controller's HTTP interface: what The Lobby's site asks for its Foundry
-Tool, and what each answer means. It reports the host's status, starts the
-host and stops it ([ADR 0006](adr/0006-the-lobby-starts-and-stops-the-host.md)).
+This is the controller's HTTP interface for The Lobby's Foundry Cabinet.
+It reports the host's status and starts and stops the host
+([ADR 0006](adr/0006-the-lobby-starts-and-stops-the-host.md)).
 The same function runs the scheduled [idle check](#the-idle-check), which has
 no route here.
 `task host:start`, `task host:stop` and the Host control workflow
@@ -62,7 +62,7 @@ URL, AWS role or command: those come only from the function's configuration.
   | --- | --- |
   | `stopped` | EC2 reports the host `stopped`. |
   | `starting` | EC2 reports `pending`. Or EC2 reports `running`, the join page has not answered 200 yet, and EC2 started the host less than 10 minutes ago. |
-  | `ready` | EC2 reports `running`, no stop is under way, and the join page answered 200. Nothing else is ever `ready`. A host with no world open is `ready` too, because Foundry answers the join page with 200 then. |
+  | `ready` | EC2 reports `running`, no stop is under way, and the join page answered 200. Foundry also answers 200 in setup. Check `checks.no_world` before offering to join. |
   | `stopping` | EC2 reports `stopping` or `shutting-down`. Or EC2 reports `running` and a stop is under way: `checks.stop` is `in_progress`, or `succeeded` less than 15 minutes after the stop was sent, while the host powers off. |
   | `unresponsive` | EC2 reports `running`, the join page does not answer 200, and EC2 started the host 10 minutes ago or more, or gave no start time. The host is on but Foundry is not answering players: Foundry shows its license page after a rebuild, it crashed, or a stop shut it down but the host never powered off. |
   | `unknown` | EC2's state could not be read: a timeout, access denied, a provider error or a record that does not match. Or EC2 reports `running` and the stop recorded on the host could not be read (`checks.stop` is `unknown`), or was not checked because EC2 gave no start time (`not_checked`), so a stop may be under way. It is never guessed. |
@@ -75,8 +75,8 @@ URL, AWS role or command: those come only from the function's configuration.
 - `started_at`: when EC2 last started the host (its `LaunchTime`), only while
   EC2 reports `pending` or `running` and gives a time. Left out otherwise.
 - `checked_at`: when the observation finished.
-- `checks` contains four observations about the host and, optionally, the open
-  world.
+- `checks` contains four observations about the host and, when known, whether
+  a world is open.
 
   | Check | Values | Meaning |
   | --- | --- | --- |
@@ -85,16 +85,16 @@ URL, AWS role or command: those come only from the function's configuration.
   | `foundry` | `responding`, `unexpected_response`, `unreachable`, `unknown`, `not_checked` | Whether the join page answered HTTP 200 within the time and size limits |
   | `stop` | `none`, `in_progress`, `succeeded`, `failed`, `unknown`, `not_checked` | The stop recorded on the host, if it was sent since EC2 last started the host: none, still running (or being cancelled), done (Foundry is down and the host powers off a minute later), or failed, timed out or cancelled (the host stays on). A stop whose record Systems Manager no longer keeps is `none`: it can't still be running |
   | `world` | An ID, or left out | The open world's ID, only on a `ready` host |
+  | `no_world` | `true`, or left out | A fresh sample found no world open on a `ready` host and no fresh positive count contradicts it |
 
   `agent`, `foundry` and `stop` are `not_checked` unless EC2 reports the host
   `running`; `stop` is also `not_checked` when a stop is recorded on the host
   but EC2 gave no start time to tell whether it was sent since.
 
   `world` is 1 to 64 lowercase letters, digits and hyphens, and starts with a
-  letter or a digit. It is left out when no world is open or the controller
-  can't tell which one is. Nothing else in the answer changes then, and a
-  caller must discard any previous value. The answers to a start and a stop
-  never carry it. [The open world](#the-open-world) has the rules.
+  letter or a digit. The two world fields are mutually exclusive. Neither
+  appears in a start or stop response. [The open world](#the-open-world)
+  has the rules.
 
 Times are UTC in RFC 3339 with whole seconds. Reasons, raw provider errors,
 page content, instance IDs and IP addresses are never in an answer.
@@ -104,13 +104,23 @@ page content, instance IDs and IP addresses are never in an answer.
 
 ### The open world
 
-The controller reads the ID from the host's
+The controller reads the host's
 [`foundry:world` tag](operations.md#connected-users) in its existing EC2 read.
-It accepts the ID by the rule it uses for the connected count: not from before
-this launch, not in the future, and at most 30 seconds old when the observation
-finishes. A missing, malformed or older value means no field. After a switch of
-worlds, the answer can name the earlier world until the host's next sample,
-normally ten seconds and at most 30.
+Both status routes use only a sample taken since the current launch and
+at most 30 seconds old when the observation finishes. A missing, unknown,
+malformed, future or expired sample leaves both world fields out.
+After a world opens or closes, the previous reading can last until the
+next sample, normally ten seconds and at most 30.
+
+On a `ready` host, a sample with an ID supplies `checks.world`. A sample with
+an empty ID means Foundry reported `active` as `false`. It supplies
+`checks.no_world` as `true` unless a fresh count is above zero. Zero alone
+says nothing about the world. The controller still returns `join_url`.
+
+The Lobby hides joining and sharing only while a confirmed `ready` reading
+has `checks.no_world` set to `true`. A failed check, a stale reading or a new
+response without the flag restores the usual link behavior. Older controllers
+omit the flag. Older clients ignore it and still offer the link.
 
 The ID is the name of the world's folder. The world's title is never in an
 answer. [ADR 0010](adr/0010-name-the-open-world-in-a-tag-of-its-own.md) has the
@@ -164,12 +174,10 @@ controller checks the Function URL's verified caller before observing the
 host. Other callers that reach the handler, including the local listener,
 get `404` with `{"code":"not_found"}`. Request headers cannot grant access.
 
-[The Lobby #264](https://github.com/CraigDevJohnson/the-lobby/issues/264)
-can switch `GET /api/foundry/admin/server` to this route after verifying
-the Member's `foundry-admin` grant. Keep `GET /api/foundry/server` on
-`GET /server` for everyone. The player response and the start and stop
-responses always omit both fields, and the controller logs always omit the
-count and the open world.
+The Lobby checks the Member's `foundry-admin` grant before calling this
+route. Its player page calls `GET /server` even for an admin. Player and
+change responses omit both `checks.users` and `idle_stop_at`. The controller
+keeps the count and both world fields out of its logs.
 
 The [host sampler](operations.md#connected-users) checks for a non-negative
 JSON integer up to `9007199254740991`, the largest safe integer in JavaScript.
