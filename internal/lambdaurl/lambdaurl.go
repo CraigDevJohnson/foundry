@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
 )
@@ -92,10 +91,11 @@ func Wrap(handler http.Handler) func(context.Context, events.LambdaFunctionURLRe
 		if req.Method == http.MethodHead {
 			return response, nil
 		}
-		response.Body = recorder.Body.String()
-		// The response is JSON, which can't hold a JPEG's bytes as text.
-		if !utf8.Valid(recorder.Body.Bytes()) {
-			response.Body, response.IsBase64Encoded = base64.StdEncoding.EncodeToString(recorder.Body.Bytes()), true
+		if recorder.Header().Get("Content-Type") == "image/jpeg" {
+			response.IsBase64Encoded = true
+			response.Body = base64.StdEncoding.EncodeToString(recorder.Body.Bytes())
+		} else {
+			response.Body = recorder.Body.String()
 		}
 		return response, nil
 	}

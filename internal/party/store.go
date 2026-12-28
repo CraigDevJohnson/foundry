@@ -52,14 +52,16 @@ type currentExport struct {
 // Worlds lists the worlds that have a current export.
 func (s *Store) Worlds(ctx context.Context) ([]string, error) {
 	worlds := []string{}
-	pages := s3.NewListObjectsV2Paginator(s.S3, &s3.ListObjectsV2Input{Bucket: &s.Bucket, Prefix: aws.String(currentPrefix)})
+	pages := s3.NewListObjectsV2Paginator(s.S3, &s3.ListObjectsV2Input{
+		Bucket: &s.Bucket, Prefix: aws.String(currentPrefix),
+	}, func(options *s3.ListObjectsV2PaginatorOptions) { options.StopOnDuplicateToken = true })
 	for pages.HasMorePages() {
 		page, err := pages.NextPage(ctx)
-		if err != nil {
+		if err != nil || (aws.ToBool(page.IsTruncated) && !pages.HasMorePages()) {
 			return nil, ErrUnavailable
 		}
 		for _, object := range page.Contents {
-			if world := strings.TrimPrefix(aws.ToString(object.Key), currentPrefix); worldPattern.MatchString(world) {
+			if world, ok := strings.CutPrefix(aws.ToString(object.Key), currentPrefix); ok && worldPattern.MatchString(world) {
 				worlds = append(worlds, world)
 			}
 		}
@@ -134,15 +136,13 @@ func (s *Store) current(ctx context.Context, world string) (*currentExport, erro
 	return export, nil
 }
 
-// kept returns a small portrait saved by an earlier read, or nil when there is
-// none to use. S3 may answer 403 for a missing key, and preparing the portrait
-// again is safe either way.
+// kept returns nil only for a confirmed cache miss or a damaged JPEG.
 func (s *Store) kept(ctx context.Context, key string) ([]byte, error) {
 	out, err := s.S3.GetObject(ctx, &s3.GetObjectInput{Bucket: &s.Bucket, Key: &key})
-	if code := httpStatus(err); code == http.StatusForbidden || code == http.StatusNotFound {
-		return nil, nil
-	}
 	if err != nil {
+		if s.absent(ctx, key, httpStatus(err)) {
+			return nil, nil
+		}
 		return nil, ErrUnavailable
 	}
 	small, err := readBody(out.Body, MaxPortraitBytes)
@@ -188,22 +188,31 @@ func (s *Store) prepare(ctx context.Context, export *currentExport, part span, k
 	return small, nil
 }
 
-// currentError explains a failed read of the export at key: it was replaced,
-// it is not there, or S3 could not say. A role that may list only some prefixes
-// can get 403 for a missing key, and a missing bucket is a 404 too, so only a
-// listing confirms that the export is not there.
 func (s *Store) currentError(ctx context.Context, key string, err error) error {
-	switch httpStatus(err) {
-	case http.StatusPreconditionFailed:
+	code := httpStatus(err)
+	if code == http.StatusPreconditionFailed || s.absent(ctx, key, code) {
 		return ErrNotFound
-	case http.StatusForbidden, http.StatusNotFound:
-		page, err := s.S3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &s.Bucket, Prefix: &key, MaxKeys: aws.Int32(1)})
-		// The key itself sorts before any longer key with the same start.
-		if err == nil && (len(page.Contents) == 0 || aws.ToString(page.Contents[0].Key) != key) {
-			return ErrNotFound
-		}
 	}
 	return ErrUnavailable
+}
+
+// With prefix-limited ListBucket a missing key can give 403, and a missing
+// bucket can give 404. The exact key sorts before longer keys with its prefix.
+func (s *Store) absent(ctx context.Context, key string, code int) bool {
+	if code != http.StatusForbidden && code != http.StatusNotFound {
+		return false
+	}
+	page, err := s.S3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket: &s.Bucket, Prefix: &key, MaxKeys: aws.Int32(1),
+	})
+	if err != nil {
+		return false
+	}
+	if len(page.Contents) == 0 {
+		return !aws.ToBool(page.IsTruncated)
+	}
+	first := aws.ToString(page.Contents[0].Key)
+	return first != key && strings.HasPrefix(first, key)
 }
 
 // readBody reads a body, stopping one byte past limit so that the caller's

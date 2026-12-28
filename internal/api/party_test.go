@@ -89,7 +89,7 @@ func (f *fakeS3) Do(r *http.Request) (*http.Response, error) {
 			f.t.Error(err)
 		}
 		if !strings.HasPrefix(key, "exports/small/") || r.Header.Get("Content-Type") != "image/jpeg" {
-			f.t.Errorf("%s with %v", call, r.Header)
+			f.t.Errorf("unexpected cache write %s with content type %q", call, r.Header.Get("Content-Type"))
 		}
 		f.objects[key] = body
 	case key == "":
@@ -267,7 +267,7 @@ func TestPartyRoutes(t *testing.T) {
 	if got := shade(t, ask(http.MethodGet, portraitPath("export-a", "m1"), site)); got != 40 {
 		t.Errorf("member's shade %d", got)
 	}
-	if calls := f.since(); !slices.Equal(calls, []string{readFooter, readSmall, original, keepSmall, confirm}) {
+	if calls := f.since(); !slices.Equal(calls, []string{readFooter, readSmall, "LIST exports/small/test-world/export-a/m1.jpg", original, keepSmall, confirm}) {
 		t.Errorf("first read's calls %q", calls)
 	}
 	if got := shade(t, ask(http.MethodGet, portraitPath("export-a", "m1"), site)); got != 40 {
@@ -422,6 +422,36 @@ func TestPartyAbsence(t *testing.T) {
 		f.before = func(string, *http.Request) (*http.Response, error) { return refuseWith(missing), nil }
 		checkLambdaResponse(t, ask(http.MethodGet, partyPath, site), http.StatusServiceUnavailable, `{"code":"unavailable"}`)
 	}
+}
+
+func TestPortraitCacheReadDenied(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusNotFound} {
+		f, ask, _ := newParty(t)
+		f.objects[currentKey] = object("export-a", picture(t, 40), picture(t, 200))
+		key := strings.TrimPrefix(readSmall, "GET ")
+		f.objects[key] = smallJPEG(t, 40)
+		f.before = func(call string, _ *http.Request) (*http.Response, error) {
+			if call == readSmall {
+				return refuseWith(code), nil
+			}
+			return nil, nil
+		}
+		response := ask(http.MethodGet, portraitPath("export-a", "m1"), site)
+		checkLambdaResponse(t, response, http.StatusServiceUnavailable, `{"code":"unavailable"}`)
+		if calls := f.since(); !slices.Equal(calls, []string{readFooter, readSmall, "LIST " + key}) {
+			t.Errorf("refused cache read caused unexpected S3 calls %q", calls)
+		}
+	}
+}
+
+func TestPartyListRefusesIncompletePage(t *testing.T) {
+	f, ask, _ := newParty(t)
+	f.before = func(string, *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		fmt.Fprint(w, "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>exports/current/demo</Key></Contents></ListBucketResult>")
+		return w.Result(), nil
+	}
+	checkLambdaResponse(t, ask(http.MethodGet, "/parties", site), http.StatusServiceUnavailable, `{"code":"unavailable"}`)
 }
 
 func TestPortraitOfAnotherExportOrActor(t *testing.T) {
