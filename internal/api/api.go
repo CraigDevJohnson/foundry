@@ -147,7 +147,7 @@ func notFound(w http.ResponseWriter, _ *http.Request) {
 func (h *Handler) cleanOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p := r.URL.EscapedPath(); !strings.HasPrefix(p, "/") || path.Clean(p) != p {
-			h.unclean(w, r)
+			h.rejectUncleanPath(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)

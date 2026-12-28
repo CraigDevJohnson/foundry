@@ -17,14 +17,9 @@ import (
 )
 
 const (
-	// Each world has one object here: its original portraits, then a footer.
-	// The host replaces it whole, so every read sees one export.
-	currentPrefix = "exports/current/"
-	// Small portraits are kept here for 7 days, as <world>/<export>/<id>.jpg.
-	smallPrefix = "exports/small/"
-	// keepTimeout bounds saving a small portrait. It has its own time, so a
-	// picture that took too long to prepare is ready for the next read.
-	keepTimeout = time.Second
+	currentPrefix     = "exports/current/"
+	smallPrefix       = "exports/small/"
+	cacheWriteTimeout = time.Second
 )
 
 // The errors a Store returns. None carries a provider error, a key or a name.
@@ -41,7 +36,6 @@ type Store struct {
 	Log    *slog.Logger
 }
 
-// currentExport is one validated read of a world's export object.
 type currentExport struct {
 	key, etag string
 	size      int64
@@ -108,7 +102,6 @@ func (s *Store) Portrait(ctx context.Context, world, exportID, id string) ([]byt
 	return small, nil
 }
 
-// current reads and validates the footer of a world's export.
 func (s *Store) current(ctx context.Context, world string) (*currentExport, error) {
 	if !worldPattern.MatchString(world) {
 		return nil, ErrNotFound
@@ -136,7 +129,6 @@ func (s *Store) current(ctx context.Context, world string) (*currentExport, erro
 	return export, nil
 }
 
-// kept returns nil only for a confirmed cache miss or a damaged JPEG.
 func (s *Store) kept(ctx context.Context, key string) ([]byte, error) {
 	out, err := s.S3.GetObject(ctx, &s3.GetObjectInput{Bucket: &s.Bucket, Key: &key})
 	if err != nil {
@@ -146,6 +138,9 @@ func (s *Store) kept(ctx context.Context, key string) ([]byte, error) {
 		return nil, ErrUnavailable
 	}
 	small, err := readBody(out.Body, MaxPortraitBytes)
+	if err == ErrInvalidExport {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +150,6 @@ func (s *Store) kept(ctx context.Context, key string) ([]byte, error) {
 	return small, nil
 }
 
-// prepare makes a small portrait from its original and keeps it under key.
 func (s *Store) prepare(ctx context.Context, export *currentExport, part span, key string) ([]byte, error) {
 	out, err := s.S3.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &s.Bucket, Key: &export.key, IfMatch: &export.etag,
@@ -178,14 +172,18 @@ func (s *Store) prepare(ctx context.Context, export *currentExport, part span, k
 		return nil, ErrNotFound
 	}
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepTimeout)
+	s.cachePortrait(ctx, key, small)
+	return small, nil
+}
+
+func (s *Store) cachePortrait(ctx context.Context, key string, small []byte) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheWriteTimeout)
 	defer cancel()
 	if _, err := s.S3.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: &s.Bucket, Key: &key, Body: bytes.NewReader(small), ContentType: aws.String("image/jpeg"),
 	}); err != nil {
 		s.Log.Warn("party", "outcome", "portrait_not_kept")
 	}
-	return small, nil
 }
 
 func (s *Store) currentError(ctx context.Context, key string, err error) error {
@@ -215,13 +213,14 @@ func (s *Store) absent(ctx context.Context, key string, code int) bool {
 	return first != key && strings.HasPrefix(first, key)
 }
 
-// readBody reads a body, stopping one byte past limit so that the caller's
-// check of the length or content refuses a longer one.
 func readBody(body io.ReadCloser, limit int64) ([]byte, error) {
 	defer body.Close()
 	data := bytes.NewBuffer(make([]byte, 0, limit+bytes.MinRead))
 	if _, err := data.ReadFrom(io.LimitReader(body, limit+1)); err != nil {
 		return nil, ErrUnavailable
+	}
+	if int64(data.Len()) > limit {
+		return nil, ErrInvalidExport
 	}
 	return data.Bytes(), nil
 }
@@ -230,7 +229,6 @@ func contentRange(part span, size int64) string {
 	return fmt.Sprintf("bytes %d-%d/%d", part.first, part.last, size)
 }
 
-// httpStatus is the status of an answer S3 refused a call with, or 0.
 func httpStatus(err error) int {
 	var refused *smithyhttp.ResponseError
 	if errors.As(err, &refused) {

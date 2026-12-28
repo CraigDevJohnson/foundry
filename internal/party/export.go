@@ -13,8 +13,6 @@ import (
 )
 
 const (
-	// footerBytes is the size of the JSON at the end of every export object,
-	// padded with spaces. It follows the original portraits.
 	footerBytes = 64 << 10
 
 	maxMembers       = 12
@@ -51,25 +49,20 @@ type Companion struct {
 	Portrait bool   `json:"portrait"`
 }
 
-// footer is what the host writes after the originals. Lengths holds the size of
-// each, a member's before its companions', and never leaves the controller.
 type footer struct {
 	Manifest Manifest `json:"manifest"`
 	Lengths  []int64  `json:"lengths"`
 }
 
-// span is an inclusive range of bytes, as HTTP counts them.
 type span struct{ first, last int64 }
 
-// parseFooter validates a footer and places each original by its actor's ID.
-// size is what the whole object must measure.
 func parseFooter(data []byte) (manifest *Manifest, originals map[string]span, size int64, err error) {
 	if len(data) != footerBytes {
 		return nil, nil, 0, ErrInvalidExport
 	}
 	var f footer
 	written := jsontext.Value(bytes.TrimRight(data, " "))
-	if !bytes.HasSuffix(written, []byte("}")) || json.Unmarshal(written, &f) != nil || !sameJSON(written, f) {
+	if !bytes.HasSuffix(written, []byte("}")) || json.Unmarshal(written, &f) != nil || !matchesFooterSchema(written, f) {
 		return nil, nil, 0, ErrInvalidExport
 	}
 
@@ -109,16 +102,12 @@ func parseFooter(data []byte) (manifest *Manifest, originals map[string]span, si
 	return m, originals, size + footerBytes, nil
 }
 
-// sameJSON says whether f holds everything in written and nothing else, so a
-// missing, null or unknown field is refused rather than dropped or defaulted.
-func sameJSON(written jsontext.Value, f footer) bool {
+func matchesFooterSchema(written jsontext.Value, f footer) bool {
 	data, err := json.Marshal(f)
 	read := jsontext.Value(data)
 	return err == nil && read.Canonicalize() == nil && written.Canonicalize() == nil && bytes.Equal(read, written)
 }
 
-// validText holds a name or summary to what the host's text() in
-// foundry-party.cjs writes: trimmed, single-spaced and free of control characters.
 func validText(s string) bool {
 	return s != "" && utf8.RuneCountInString(s) <= maxText &&
 		strings.Trim(s, " ") == s && !strings.Contains(s, "  ") &&

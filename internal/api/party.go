@@ -4,17 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
+	"path"
 	"time"
 
 	"github.com/CraigDevJohnson/foundry/internal/party"
 )
 
-// partyTimeout bounds the S3 reads for one party answer. The site gives up on a
-// party call at 5 seconds.
 const partyTimeout = 4 * time.Second
 
-// partyRead admits only the site's own signed calls, before anything is read.
 func (h *Handler) partyRead(read http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.Party == nil || !h.signedBySite(r) {
@@ -68,17 +65,17 @@ func (h *Handler) partyError(w http.ResponseWriter, err error, absent string) {
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "unavailable"})
 }
 
-// unclean answers a path that ServeMux would redirect. A party path with an
-// empty or dot part names no party or portrait, and the site is told so.
-func (h *Handler) unclean(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(r.URL.EscapedPath(), "/")
-	known := h.Party != nil && h.signedBySite(r) && len(parts) > 1 && parts[1] == "parties"
-	switch {
-	case known && len(parts) == 3:
-		h.partyError(w, party.ErrNotFound, "no_party")
-	case known && len(parts) == 6 && parts[4] == "portraits":
-		h.partyError(w, party.ErrNotFound, "no_portrait")
-	default:
-		notFound(w, r)
+func (h *Handler) rejectUncleanPath(w http.ResponseWriter, r *http.Request) {
+	if h.Party != nil && h.signedBySite(r) {
+		p := r.URL.EscapedPath()
+		if match, _ := path.Match("/parties/*", p); match {
+			h.partyError(w, party.ErrNotFound, "no_party")
+			return
+		}
+		if match, _ := path.Match("/parties/*/*/portraits/*", p); match {
+			h.partyError(w, party.ErrNotFound, "no_portrait")
+			return
+		}
 	}
+	notFound(w, r)
 }
