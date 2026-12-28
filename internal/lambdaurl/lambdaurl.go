@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
 )
@@ -23,7 +24,7 @@ func CallerARN(ctx context.Context) string {
 	return arn
 }
 
-// Wrap adapts the controller's JSON and empty responses to Function URL events.
+// Wrap adapts the controller's JSON, JPEG and empty responses to Function URL events.
 func Wrap(handler http.Handler) func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
 	return func(ctx context.Context, event events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
 		var body io.Reader = strings.NewReader(event.Body)
@@ -46,9 +47,15 @@ func Wrap(handler http.Handler) func(context.Context, events.LambdaFunctionURLRe
 		if !strings.HasPrefix(path, "/") {
 			path = "/" + path
 		}
-		req, err := http.NewRequestWithContext(ctx, strings.ToUpper(rc.HTTP.Method), "https://"+rc.DomainName+path, body)
+		req, err := http.NewRequestWithContext(ctx, strings.ToUpper(rc.HTTP.Method), "https://"+rc.DomainName, body)
 		if err != nil {
 			return events.LambdaFunctionURLResponse{}, err
+		}
+		// A path that is not valid percent-encoding is taken as it is, so the
+		// routes answer it.
+		req.URL.Path, req.URL.RawPath = path, path
+		if decoded, err := url.PathUnescape(path); err == nil {
+			req.URL.Path = decoded
 		}
 		req.URL.RawQuery = event.RawQueryString
 		if req.URL.RawQuery == "" && len(event.QueryStringParameters) > 0 {
@@ -77,11 +84,19 @@ func Wrap(handler http.Handler) func(context.Context, events.LambdaFunctionURLRe
 		for name, values := range recorder.Header() {
 			headers[name] = strings.Join(values, ",")
 		}
-		return events.LambdaFunctionURLResponse{
+		response := events.LambdaFunctionURLResponse{
 			StatusCode: recorder.Code,
 			Headers:    headers,
-			Body:       recorder.Body.String(),
 			Cookies:    []string{},
-		}, nil
+		}
+		if req.Method == http.MethodHead {
+			return response, nil
+		}
+		response.Body = recorder.Body.String()
+		// The response is JSON, which can't hold a JPEG's bytes as text.
+		if !utf8.Valid(recorder.Body.Bytes()) {
+			response.Body, response.IsBase64Encoded = base64.StdEncoding.EncodeToString(recorder.Body.Bytes()), true
+		}
+		return response, nil
 	}
 }

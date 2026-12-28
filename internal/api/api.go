@@ -1,7 +1,8 @@
 // Package api is the controller's HTTP interface. Only The Lobby's site calls
 // it, with requests signed for the function's AWS_IAM Function URL (the-lobby
-// ADR 0006, ADR 0005 here). It reports the host's status, and starts and stops
-// the host on request (ADR 0006 here). docs/status-api.md is the contract.
+// ADR 0006, ADR 0005 here). It reports the host's status, starts and stops the
+// host on request (ADR 0006 here), and serves the last party the host exported.
+// docs/status-api.md is the contract.
 // It also holds the idle check (idle.go), which EventBridge runs and no route
 // reaches (ADR 0009 here).
 package api
@@ -22,6 +23,7 @@ import (
 
 	"github.com/CraigDevJohnson/foundry/internal/control"
 	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
+	"github.com/CraigDevJohnson/foundry/internal/party"
 	"github.com/CraigDevJohnson/foundry/internal/status"
 )
 
@@ -72,16 +74,18 @@ type Changer interface {
 	RecordIdleSince(context.Context, time.Time) error
 }
 
-// Handler serves status, start, stop and health checks.
+// Handler serves status, start, stop, parties and health checks.
 // Status, Change and Log are required.
 type Handler struct {
 	Status Observer
 	Change Changer
+	// Party reads the party exports. Nil serves no party routes.
+	Party *party.Store
 	// JoinURL is the join page players open, the configured FOUNDRY_HTTPS_URL.
 	JoinURL string
 	// SiteSession is the start of the site role's session ARN, from
-	// SiteSession. Only this site may read admin status or name the
-	// Member who asked for a change. Empty trusts no site.
+	// SiteSession. Only this site may read admin status and parties, or name
+	// the Member who asked for a change. Empty trusts no site.
 	SiteSession string
 	// FunctionName identifies the Lambda that handled a change. Empty for local HTTP.
 	FunctionName string
@@ -104,6 +108,9 @@ func (h *Handler) Router() http.Handler {
 	}{
 		{http.MethodGet, "/server", h.server},
 		{http.MethodGet, "/admin/server", h.adminServer},
+		{http.MethodGet, "/parties", h.partyRead(h.worlds)},
+		{http.MethodGet, "/parties/{world}", h.partyRead(h.party)},
+		{http.MethodGet, "/parties/{world}/{export}/portraits/{id}", h.partyRead(h.portrait)},
 		{http.MethodPost, "/server/start", h.start},
 		{http.MethodPost, "/server/stop", h.stop},
 		{http.MethodGet, "/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }},
@@ -126,7 +133,7 @@ func (h *Handler) Router() http.Handler {
 		})
 	}
 	mux.HandleFunc("/", notFound)
-	return h.logRequests(noStore(cleanOnly(mux)))
+	return h.logRequests(noStore(h.cleanOnly(mux)))
 }
 
 func notFound(w http.ResponseWriter, _ *http.Request) {
@@ -135,11 +142,12 @@ func notFound(w http.ResponseWriter, _ *http.Request) {
 
 // cleanOnly answers 404 for a path not in clean form, such as //server or
 // /server/../server, which ServeMux would otherwise redirect to the clean path
-// with an HTML body. No route ends in a slash.
-func cleanOnly(next http.Handler) http.Handler {
+// with an HTML body. Like ServeMux, it reads the path as it was escaped. No
+// route ends in a slash.
+func (h *Handler) cleanOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p := r.URL.Path; !strings.HasPrefix(p, "/") || path.Clean(p) != p {
-			notFound(w, r)
+		if p := r.URL.EscapedPath(); !strings.HasPrefix(p, "/") || path.Clean(p) != p {
+			h.unclean(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)
