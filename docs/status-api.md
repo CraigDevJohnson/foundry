@@ -206,12 +206,19 @@ No response includes a bucket, object key, provider error, original portrait,
 file name, world title, ownership, user or Foundry actor ID. Logs use
 route patterns and omit the party data, world ID and export ID.
 
-The controller gives S3 reads four seconds. Saving a freshly resized
-portrait has a separate one-second limit. Decoding a large original can outlast
-the site's five-second wait. If only the cache write fails,
-the controller can still serve the verified JPEG after confirming that the
-export is current. If the read deadline has passed, the caller gets
-`503` and a later request can use any copy that was saved.
+The site waits five seconds. The controller gives S3 reads four seconds.
+Decoding a large portrait can take longer. Saving the JPEG has its own
+one-second limit. If only the save fails, the controller can still serve
+the JPEG after checking that the export is current. If the read deadline
+has passed, the handler returns `503`. A later request can reuse the JPEG
+only if the save finished.
+
+[Lambda's ten-second limit](../infra/controller.tf) applies to the whole
+invocation. If it ends the invocation before the save, the caller can get
+a function error and the next read starts from the original again. That
+can repeat and trigger the [controller alarm](operations.md#alerts).
+Each successful shutdown export has a new ID, so even an unchanged
+picture needs a fresh resize on the first read after each publication.
 
 ### `GET /parties`
 

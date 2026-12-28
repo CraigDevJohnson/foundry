@@ -168,9 +168,8 @@ outcome and, on success, counts. The stop's normal output stays the same.
 
 The last two outcomes can end with `, out of time`, `, interrupted`
 or `, internal error`. Check the host's network and S3 grant for repeated
-upload failures.
-Never delete the last good export to retry. The next clean stop can
-replace it. A missing journal entry proves nothing, for example after
+upload failures. Keep the last good export until the next clean stop
+replaces it. A missing journal entry proves nothing, for example after
 a reboot without persistent logs or before the proxy action installed the
 exporter. Use the signed read below to check what the site can see.
 
@@ -179,6 +178,11 @@ termination. A power loss or `SIGKILL` can prevent that cleanup. After
 such an interruption check for leftover `/var/tmp/foundry-party-*`
 folders in a private session. Confirm that no export is using a folder
 before removing it.
+
+Foundry has no export alarm. To check an unconfirmed upload, verify the
+`project=foundry` tag on the instance role and that EC2 issued its
+credentials in the expected account, Region and VPC. See the
+[access table](../infra/README.md#party-storage).
 
 ### Install and check
 
@@ -194,11 +198,29 @@ first. Craig approves each live step, including the check of a real party.
 3. Read `GET /parties/{world}` through the configured site's signed
    controller client. Compare the export time with this stop to rule out
    an older success. A direct operator request cannot stand in for the
-   site role. Confirm the member and companion counts privately and test
-   a portrait if present. Record counts and yes or no only on
+   site role. Confirm the member and companion counts privately. If
+   portraits are present, check the first read of the largest one and a
+   repeat read. When the host is next available, check the
+   [journal entry](#read-the-outcome) for this stop.
+   Record counts and yes or no only on
    [#115](https://github.com/CraigDevJohnson/foundry/issues/115).
    Keep names, IDs, pictures, raw responses and file paths out of issues
    and workflow logs.
+
+### Portrait timeouts
+
+The first read of each portrait after every publication has to resize
+the original. A large image can exceed the site's five-second wait.
+If the controller saves the JPEG, a later read can use it. If Lambda
+ends the invocation at ten seconds before the save, every attempt may
+time out. A [Lambda timeout counts as a function error](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html).
+One error in five minutes can trigger `foundry-<env>-controller-failing`.
+
+Compare the timeout with the first portrait request in a private session.
+Check whether the party manifest and other portraits still work. Avoid
+repeated requests for a picture that times out. Check the
+original's size and dimensions privately before changing the picture or
+the controller's memory setting.
 
 ### Remove a world's export
 
@@ -281,7 +303,7 @@ The alarms also report recovery. None stops the host; the
 | `foundry-idle-check-failed` | Two checks in a row failed, so a forgotten host won't stop. Read the `idle_check` lines in the prod [controller log](#the-lobbys-controller) and see [Idle stop](#idle-stop). |
 | `foundry-dev-controller-change-failed` or `foundry-prod-controller-change-failed` | Check the matching [controller log](#the-lobbys-controller) for the `start` or `stop` outcome. For `sent_not_recorded`, check the command ID before retrying. The stop was sent even though its tags were not saved. |
 | `foundry-status-check-failed` | Check the instance and system status checks in EC2. |
-| `foundry-<env>-controller-failing` | Check the function log for a crash, timeout or configuration error. |
+| `foundry-<env>-controller-failing` | Check the function log for a crash, timeout or configuration error, including a [slow portrait](#portrait-timeouts). |
 | `foundry-stop-failed` | Check the [Systems Manager command output](#the-lobbys-controller). This EventBridge rule reports a stop that failed after the controller sent it, for a Member or for the [idle stop](#idle-stop). |
 
 The snapshot alarm counts [DLM completions](https://docs.aws.amazon.com/ebs/latest/userguide/monitor-dlm-cw-metrics.html)
