@@ -229,10 +229,10 @@ separately. A merge alone changes nothing in AWS.
    `tofu -chdir=infra apply party-host.tfplan`. A targeted plan covers
    only this one administrative step.
 3. Run a full [Deploy plan and matching apply](#deploying) with rebuild
-   off. Expect the controller code, configuration and policies and the
-   Systems Manager documents. Check that the host role no longer has a
-   pending edit. The deployer cannot apply it. A host or volume replacement
-   is outside this rollout.
+   off. Expect both controllers to move from 256 MB to 768 MB. Also check
+   the controller code, policies and Systems Manager documents. Confirm
+   that the host role has no pending edit. The deployer cannot apply it.
+   A host or volume replacement is outside this rollout.
 4. With nobody playing or preparing, use the
    [proxy action and live check](../docs/operations.md#party-exports).
    A new Systems Manager document alone does not install the scripts on
@@ -247,6 +247,11 @@ its site's role, `site-dev-server` or `site-prod-server`. EventBridge may also
 invoke the prod function, for the [idle check](../docs/operations.md#idle-stop).
 Both roles must already exist:
 Lambda refuses a grant to a role it can't find.
+
+OpenTofu sets both controllers to 768 MB so Lambda allocates more CPU
+for [resizing portraits on first read](../docs/operations.md#portrait-timeouts).
+The setting applies to every request and the prod idle check. The function
+timeout stays at ten seconds.
 
 1. The Deploy workflow builds the zip with `task build`, which writes
    `dist/bootstrap.zip`. The same source gives the same zip, so a later plan

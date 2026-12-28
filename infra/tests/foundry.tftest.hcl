@@ -788,11 +788,11 @@ run "controller_names_carry_the_site_environment" {
         f.runtime == "provided.al2023" &&
         f.architectures == tolist(["arm64"]) &&
         f.handler == "bootstrap" &&
-        f.memory_size == 256 &&
+        f.memory_size == 768 &&
         f.timeout == 10
       )
     ])
-    error_message = "The zip from `task build` is one static arm64 binary named bootstrap for provided.al2023, with 256 MB and a 10 second timeout."
+    error_message = "Both controllers must run the arm64 bootstrap on provided.al2023 with 768 MB of memory and a 10-second timeout."
   }
 
   assert {

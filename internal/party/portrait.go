@@ -38,7 +38,7 @@ func RenderPortrait(original []byte) ([]byte, error) {
 		return nil, ErrInvalidPortrait
 	}
 	// A progressive JPEG (SOF2) keeps coefficients between scans. Like a
-	// 16-bit PNG, it needs a smaller pixel budget on a 256 MiB controller.
+	// 16-bit PNG, it needs more memory per pixel during decoding.
 	limit := maxPixels
 	if cfg.ColorModel == color.RGBA64Model || cfg.ColorModel == color.NRGBA64Model ||
 		(format == "jpeg" && bytes.Contains(original, []byte{0xff, 0xc2})) {

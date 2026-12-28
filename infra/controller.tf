@@ -241,7 +241,7 @@ resource "aws_lambda_function" "controller" {
   runtime          = "provided.al2023"
   architectures    = ["arm64"]
 
-  memory_size = 256
+  memory_size = 768
   # The site waits 7 seconds for host controls and 5 for party reads.
   # Recording a stop or saving a resized portrait can outlast the caller.
   timeout = 10
