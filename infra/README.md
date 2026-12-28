@@ -12,11 +12,12 @@ restores and the license) is in [docs/operations.md](../docs/operations.md).
 | `backend.tf` | State in `foundry-tofu-state-793680745829` (workloads, us-west-2), key `foundry/terraform.tfstate`, native S3 lockfile, profile `var.aws_profile` |
 | `providers.tf` | The workloads provider (`var.aws_profile`, 793680745829), tagging `project=foundry` and ignoring the controller's tags (`foundry:stop-command`, `foundry:stop-requested`, `foundry:idle-since`) and the host's (`foundry:users`, `foundry:world`) |
 | `state.tf` | The state bucket, imported after it is created by CLI, with `prevent_destroy` and a TLS-only bucket policy |
+| `bootstrap/party.tf` | [Party storage](#party-storage) for the host and both controllers. The deploy role has no direct access to this bucket. |
 | `network.tf` | Default VPC, its default subnet in AZ ID `usw2-az2` (us-west-2a in workloads), and the `foundry` security group: 80/tcp and 443/tcp from `0.0.0.0/0` (nginx, [ADR 0008](../docs/adr/0008-serve-foundry-on-443-through-nginx-on-the-host.md)), all IPv4 egress, no SSH and no 30000 |
-| `host.tf` | The workloads host: `foundry-host` role (SSM default instance policy, `ssm:GetParameter*` on `parameter/foundry` and `parameter/foundry/*` only, `ec2:CreateTags` for [its own user count and open world](../docs/operations.md#connected-users), no KMS, exclusive lists for both managed and inline policies) and instance profile, the t4g.small instance (IMDSv2, no key pair, encrypted 10 GiB gp3 root), the 20 GiB `foundry-data` volume with `prevent_destroy`, the Elastic IP with `prevent_destroy`, and [alarms](../docs/operations.md#alerts) for failed status checks (D18) and a long-running host |
+| `host.tf` | The workloads host: `foundry-host` role (SSM default instance policy, `ssm:GetParameter*` on `parameter/foundry` and `parameter/foundry/*` only, `ec2:CreateTags` for [its own user count and open world](../docs/operations.md#connected-users), [write access to current parties](#party-storage), no KMS, exclusive lists for both managed and inline policies) and instance profile, the t4g.small instance (IMDSv2, no key pair, encrypted 10 GiB gp3 root), the 20 GiB `foundry-data` volume with `prevent_destroy`, the Elastic IP with `prevent_destroy`, and [alarms](../docs/operations.md#alerts) for failed status checks (D18) and a long-running host |
 | `backups.tf` | To preserve a recovery point from before the last session through long breaks, the policy uses `foundry-dlm` to keep 7 daily snapshots (10:00 UTC), 4 weekly (Sunday at 11:00 UTC) and 6 monthly (first of the month at 12:00 UTC) per volume tagged `project=foundry`. The [`foundry-snapshots-missing` alarm](../docs/operations.md#alerts) counts completions across all schedules. |
 | `ci.tf` | Sets the inline policy of `foundry-host-control-ci`. The role can inspect and back up this host, start and stop it, and send four parameterless SSM commands to it. These are `foundry-shutdown`, `foundry-proxy-setup`, [`foundry-diagnose`](../docs/operations.md#diagnose-the-host) and [`foundry-patch`](../docs/operations.md#patch-amazon-linux). A `removed` block hands the role to `bootstrap/` without deleting it |
-| `controller.tf` | The controller The Lobby's Foundry Tool calls ([ADR 0005](../docs/adr/0005-the-lobby-calls-the-controller-through-a-function-url.md), [ADR 0006](../docs/adr/0006-the-lobby-starts-and-stops-the-host.md)), once per site environment: the `foundry-<env>-controller` Lambda (Go, provided.al2023, arm64) with its log group (30 days), the inline policy of its role, which `bootstrap/` makes inside `foundry-workload-boundary` (own log streams; `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation` and `ssm:GetCommandInvocation`; `ec2:StartInstances` on the host; `ssm:SendCommand` of `foundry-stop` to the host; `ec2:CreateTags` on the host for the two stop tags and the idle timer only; exclusive lists for both managed and inline policies), an `AWS_IAM` Function URL granted only to `site-<env>-server`, and [alarms](../docs/operations.md#alerts) for Lambda errors and failed start or stop operations. Shared by both: the parameterless `foundry-stop` document (`templates/foundry-stop.sh.tftpl`: it runs `templates/foundry-shutdown.sh` from a file of its own, then `templates/foundry-power-off.sh` only if the shutdown exits 0) and the `foundry-stop-failed` EventBridge rule, which sends a failed, timed-out or cancelled stop to the same topic. The prod function also runs the [idle check](../docs/operations.md#idle-stop): the `foundry-idle-stop` rule, its target, its invoke permission and the `foundry-idle-check-failed` alarm. A `removed` block forgets the controllers' roles without deleting them, for `bootstrap/` to adopt, if an earlier apply of this root made them |
+| `controller.tf` | The controller The Lobby's Foundry Tool calls ([ADR 0005](../docs/adr/0005-the-lobby-calls-the-controller-through-a-function-url.md), [ADR 0006](../docs/adr/0006-the-lobby-starts-and-stops-the-host.md)), once per site environment: the `foundry-<env>-controller` Lambda (Go, provided.al2023, arm64) with its log group (30 days), the inline policy of its role, which `bootstrap/` makes inside `foundry-workload-boundary` (own log streams; `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation` and `ssm:GetCommandInvocation`; `ec2:StartInstances` on the host; `ssm:SendCommand` of `foundry-stop` to the host; `ec2:CreateTags` on the host for the two stop tags and the idle timer only, [party reads and portrait caching](#party-storage); exclusive lists for both managed and inline policies), an `AWS_IAM` Function URL granted only to `site-<env>-server`, and [alarms](../docs/operations.md#alerts) for Lambda errors and failed start or stop operations. Shared by both: the parameterless `foundry-stop` document (`templates/foundry-stop.sh.tftpl`: it runs `templates/foundry-shutdown.sh` from a file of its own, then `templates/foundry-power-off.sh` only if the shutdown exits 0) and the `foundry-stop-failed` EventBridge rule, which sends a failed, timed-out or cancelled stop to the same topic. The prod function also runs the [idle check](../docs/operations.md#idle-stop): the `foundry-idle-stop` rule, its target, its invoke permission and the `foundry-idle-check-failed` alarm. A `removed` block forgets the controllers' roles without deleting them, for `bootstrap/` to adopt, if an earlier apply of this root made them |
 | `templates/` | The shutdown script, the read-only report (`foundry_diagnose.py`) and first-boot user data (no secrets, never formats a disk). The gzip-compressed first-boot script installs the reverse proxy, its options helper, the certbot deploy hook, and the user sampler (`foundry-users.py`). The `foundry-proxy-setup` document carries the same files to a built host |
 | `outputs.tf` | Instance, Elastic IP, root volume, data volume, Availability Zone and security group IDs for the runbook, and the controller's URLs and function ARNs per site environment for the-lobby |
 | `variables.tf` | `ami_id` (AL2023 arm64; the instance ignores later changes). Change it only by committing a new default, never with `-var`, so every plan sees the same value. `controller_package_path`, the controller's zip, relative to `infra/` (default `../dist/bootstrap.zip`, which `task build` writes). `aws_profile`, the named profile for the backend and provider (default `workloads-admin`) |
@@ -106,7 +107,7 @@ Check it on both runs: the digest covers it.
 
 ## The deploy role
 
-`bootstrap/` holds the `foundry-deployer` role, the
+`bootstrap/` holds the [party bucket](#party-storage), the `foundry-deployer` role, the
 `foundry-workload-boundary` boundary, and the three roles inside that
 boundary: the two controllers' roles and `foundry-host-control-ci`. It is
 applied by Craig with `workloads-admin`, once before the first Deploy run and
@@ -130,9 +131,14 @@ from Foundry's own instances. A change that adds a new kind of EC2 resource,
 or an argument that needs another call, adds that call there and is applied
 to the bootstrap first.
 
-The [policy size test](bootstrap/tests/size.tftest.hcl) excludes whitespace
-when counting characters. CI fails if the deploy role's single inline
-policy exceeds 9,900 characters. That leaves 340 characters below
+The [policy size test](bootstrap/tests/size.tftest.hcl) targets only the two
+policies under test. This keeps the protected party bucket out of the
+test's simulated destroy. OpenTofu warns about targeting during that test.
+The separate mocked plans check the bucket controls.
+
+The size test excludes whitespace when counting characters. CI fails if
+the deploy role's single inline policy exceeds 9,900 characters. That
+leaves 340 characters below
 [IAM's limit of 10,240](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html#reference_iam-quotas-entity-length).
 If the policy grows too large, trim it or move statements into a managed
 policy. The permissions boundary has a separate limit of 6,144 characters.
@@ -150,12 +156,12 @@ public:
 Then, on a computer with an Identity Center session, from the repository root:
 
 ```sh
-tofu -chdir=infra/bootstrap init
+tofu -chdir=infra/bootstrap init -lockfile=readonly
 tofu -chdir=infra/bootstrap plan -out=bootstrap.tfplan
 ```
 
-The first plan imports 1, adds 7 and changes 1 (3, 5 and 3 if an apply of
-the infra root already made the controllers' roles). It adds the boundary, the
+A new bootstrap creates the [party bucket](#party-storage) and its controls.
+The role setup adds the boundary, the
 deploy role, its inline policy, its two exclusive lists and the two
 controllers' roles. It imports `foundry-host-control-ci`, which the infra root
 made first, and changes it in place to put it inside the boundary. After
@@ -172,6 +178,65 @@ change, over that earlier bootstrap).
 The first Deploy plan after that forgets `foundry-host-control-ci` without
 deleting it, since `bootstrap/` now holds it, and so the controllers' roles
 if the infra root made them.
+
+## Party storage
+
+The [bootstrap root](bootstrap/party.tf) owns `foundry-party-<account-id>`
+in the workloads account in `us-west-2`. The provider tags it
+`project=foundry`. The bucket blocks public access, disables ACLs, uses
+SSE-S3 by default, denies requests without TLS and has no versioning.
+OpenTofu prevents destruction. The bucket is separate from state.
+
+| Principal | Access to this bucket |
+| --- | --- |
+| `foundry-host` | Put and delete only under `exports/current/`. The role must carry `project=foundry`. EC2 must have issued its credentials in this account, Region and the host's VPC. No reads or listing. |
+| `foundry-dev-controller` and `foundry-prod-controller` | List with a prefix under `exports/`, read objects there, and write only under `exports/small/`. Both controllers see the same worlds. Neither can delete an object. |
+| Host control, the deploy role and the site roles | No direct bucket access. Each site calls only its own controller. The deploy role can change controller code and the commands that run on the host. |
+
+The [shared boundary](bootstrap/deployer.tf) restricts all three S3 grants
+to the two controller role ARNs. This keeps the grants away from Host
+control even if its inline policy changes. The host's
+[`ec2:SourceInstanceARN` condition](host.tf) covers a rebuilt instance.
+It also covers any other instance that receives that same role in the
+same VPC. Assign the role only to Foundry.
+
+S3 keeps one current object per world. After seven days the lifecycle
+rules abort incomplete uploads and expire resized portraits. The current
+export, including the original images, never expires.
+[ADR 0011](../docs/adr/0011-export-the-party-at-shutdown.md) describes how
+the export is replaced.
+
+### Roll out party exports
+
+Review each plan against the intended commit. Craig approves each change
+separately. A merge alone changes nothing in AWS.
+
+1. Craig applies `infra/bootstrap` as described [above](#the-deploy-role).
+   Expect the bucket, its controls and the S3 statements in the existing
+   boundary. The deployer needs no new permissions.
+2. Craig applies the [host role policy](host.tf) by hand with
+   `workloads-admin`. Build the controller package first. Use the
+   [pinned CLI](#commands) and review the saved plan in private.
+
+   ```sh
+   task build
+   tofu -chdir=infra init -lockfile=readonly
+   tofu -chdir=infra plan -target=aws_iam_role_policy.host -out=party-host.tfplan
+   ```
+
+   Stop if this plan changes anything beyond the intended host policy.
+   After approval, apply that exact plan with
+   `tofu -chdir=infra apply party-host.tfplan`. A targeted plan covers
+   only this one administrative step.
+3. Run a full [Deploy plan and matching apply](#deploying) with rebuild
+   off. Expect the controller code, configuration and policies and the
+   Systems Manager documents. Check that the host role no longer has a
+   pending edit. The deployer cannot apply it. A host or volume replacement
+   is outside this rollout.
+4. With nobody playing or preparing, use the
+   [proxy action and live check](../docs/operations.md#party-exports).
+   A new Systems Manager document alone does not install the scripts on
+   an existing host.
 
 ## The controller
 

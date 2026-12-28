@@ -128,6 +128,10 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
 - [Stop a forgotten host after an idle hour](docs/adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)
 - [Name the open world in a tag of its own](docs/adr/0010-name-the-open-world-in-a-tag-of-its-own.md)
   records the one automatic stop and what counts as nobody using the host.
+- [Export the open world's party at shutdown](docs/adr/0011-export-the-party-at-shutdown.md)
+  explains why both controllers can serve the last complete party while
+  the host is off. [Party storage](infra/README.md#party-storage) lists the
+  rollout steps.
 - [Backend architecture](docs/adr/0003-serverless-management-backend.md) records
   the Go Lambda controller direction; its notes mark the parts later replaced
   (recovery storage, invocation, and The Lobby's start and stop).
@@ -148,6 +152,8 @@ Minor and patch updates merge on their own once the required checks pass
 updates of a 0.x dependency, and every GitHub Actions update wait for Craig's
 review.
 
+Use Node 24 and run `npm ci --prefix tests/party --ignore-scripts`, then
+`npm test --prefix tests/party` for the synthetic LevelDB tests.
 Run `python3 -m unittest discover -s tests -v` for the offline host and
 operator checks. [Host contract](.github/workflows/host.yml) also checks
 the service, timer override and scripts that OpenTofu renders for EC2 and

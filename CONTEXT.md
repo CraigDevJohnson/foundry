@@ -10,8 +10,8 @@ and its host.
 _Avoid_: Foundry VTT (when referring to management tools)
 
 **Controller**:
-The management plane's backend: the Lambda function The Lobby's site calls for
-the host's status, and to start the host or send it the stop. One runs for
+The Lambda function The Lobby calls to read the host's status and party
+exports, start the host or send it the stop. One runs for
 each Lobby site environment. The prod one also runs the idle check.
 
 **Deploy run**:
@@ -47,6 +47,19 @@ Playing in a game does not grant permission to manage the host.
 The name of a world's folder in Foundry VTT, such as `test-world`. The host
 reports the open world's ID, and The Lobby maps it to a campaign name.
 _Avoid_: World title (which stays on the host), world name
+
+**Party**
+
+The characters on one world's Party sheet and their linked companions.
+A companion listed on the sheet still belongs under its character.
+The party is independent of who is connected or can manage the host.
+
+**Party export**
+
+The last complete copy of a world's party for The Lobby. The host publishes
+it after a clean shutdown and the controller can read it while the host is
+off. Each export has its own ID and numbering for members and companions.
+It has too little data to restore a world.
 
 **Foundry VTT service**:
 The running Foundry VTT application on the host. Restarting this service is a
