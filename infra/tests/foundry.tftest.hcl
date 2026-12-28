@@ -1096,7 +1096,7 @@ run "stop_document_shuts_foundry_down_then_powers_off" {
     condition = (
       strcontains(
         jsondecode(aws_ssm_document.stop.content).mainSteps[0].inputs.runCommand[0],
-        "if ! cat >\"$shutdown\" <<'FOUNDRY_SHUTDOWN_SCRIPT'\n${file("templates/foundry-shutdown.sh")}FOUNDRY_SHUTDOWN_SCRIPT\nthen\n  echo \"Could not write the shutdown script; leaving the host running\" >&2\n  exit 1\nfi\n\nif ! bash \"$shutdown\"; then\n  echo \"The shutdown failed; leaving the host running\" >&2\n  exit 1\nfi\n"
+        "if ! cat >\"$shutdown\" <<'FOUNDRY_SHUTDOWN_SCRIPT'\n${file("templates/foundry-shutdown.sh")}FOUNDRY_SHUTDOWN_SCRIPT\nthen\n  echo \"Could not write the shutdown script; leaving the host running\" >&2\n  exit 1\nfi\n\nif ! bash \"$shutdown\" 9>&-; then\n  echo \"The shutdown failed; leaving the host running\" >&2\n  exit 1\nfi\n"
       ) &&
       endswith(
         jsondecode(aws_ssm_document.stop.content).mainSteps[0].inputs.runCommand[0],

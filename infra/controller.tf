@@ -177,9 +177,6 @@ data "aws_iam_policy_document" "controller" {
     }
   }
 
-  # The party exports, which both controllers serve while the host is off. The
-  # only thing a controller writes is a small copy of a portrait. The boundary
-  # repeats these three grants (bootstrap/deployer.tf).
   statement {
     sid       = "ListPartyExports"
     actions   = ["s3:ListBucket"]
@@ -233,7 +230,7 @@ resource "aws_lambda_function" "controller" {
   for_each = local.site_environments
 
   function_name = local.controller_names[each.key]
-  description   = "Foundry host status, start and stop for The Lobby ${each.key} site"
+  description   = "Foundry status, session controls and parties for The Lobby ${each.key} site"
   role          = local.controller_role_arns[each.key]
 
   # `task build` writes the same zip for the same source, so an unchanged
@@ -245,9 +242,8 @@ resource "aws_lambda_function" "controller" {
   architectures    = ["arm64"]
 
   memory_size = 256
-  # Every route answers and every idle check ends within 6 seconds, and a sent
-  # stop's record within 2 more; the site gives up at 7, so a longer run would
-  # only cost money. A stop never waits for the host.
+  # The site waits 7 seconds for host controls and 5 for party reads.
+  # Recording a stop or saving a resized portrait can outlast the caller.
   timeout = 10
 
   environment {

@@ -28,7 +28,6 @@ locals {
   # label and UUID and must never be taken for /foundry.
   data_volume_device = "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(aws_ebs_volume.data.id, "-", "")}"
 
-  # The export runs on the host at shutdown and uploads to the party bucket.
   party_export_script = replace(file("${path.module}/templates/foundry-party-export.py"), "@PARTY_BUCKET@", local.party_bucket)
 
   user_data = templatefile("${path.module}/templates/user-data.sh", {
@@ -46,7 +45,6 @@ locals {
   # The host's sampler writes these on its own instance, in one call.
   sampler_tag_keys = ["foundry:users", "foundry:world"]
 
-  # The party exports' private bucket, which infra/bootstrap makes (party.tf).
   party_bucket     = "foundry-party-${local.workloads_account_id}"
   party_bucket_arn = "arn:aws:s3:::${local.party_bucket}"
 

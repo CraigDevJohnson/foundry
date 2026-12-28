@@ -59,9 +59,9 @@ class PartyExportTests(unittest.TestCase):
 
     def run_script(self, *args, seconds=20):
         source = (TEMPLATES / 'foundry-party-export.py').read_text()
-        self.assertIn('\nSECONDS = 24\n', source)
+        self.assertIn('\nREAD_AND_UPLOAD_SECONDS = 24\n', source)
         script = self.root / 'usr/local/sbin/foundry-party-export'
-        script.write_text(source.replace('\nSECONDS = 24\n', f'\nSECONDS = {seconds}\n')
+        script.write_text(source.replace('\nREAD_AND_UPLOAD_SECONDS = 24\n', f'\nREAD_AND_UPLOAD_SECONDS = {seconds}\n')
                           .replace('@PARTY_BUCKET@', 'foundry-party-test'))
         script.chmod(0o755)
         result = subprocess.run([sys.executable, '-IB', script, *args], capture_output=True, text=True, timeout=30,
@@ -141,6 +141,23 @@ class PartyExportTests(unittest.TestCase):
                 started = time.monotonic()
                 self.export(outcome, programs, seconds=1.5)
                 self.assertLess(time.monotonic() - started, 6)
+                self.assert_descendant_stopped()
+
+    def test_interrupting_the_supervisor_cleans_up_the_reader_or_upload(self):
+        for name, interrupt, outcome, programs in (
+            ('node-24', 'SIGHUP', 'not published, interrupted', ['node-24']),
+            ('aws', 'SIGTERM', 'upload unconfirmed, interrupted', ['node-24', 'aws']),
+        ):
+            with self.subTest(name=name):
+                (self.root / 'calls').unlink(missing_ok=True)
+                self.does('node-24', f'print("{COUNTS}")')
+                self.does(name, f'''
+import signal
+(root / 'descendant').write_text(str(os.getpid()))
+os.kill(os.getppid(), signal.{interrupt})
+time.sleep(5)
+''')
+                self.export(outcome, programs)
                 self.assert_descendant_stopped()
 
     def test_a_program_that_exits_leaves_no_child_behind(self):

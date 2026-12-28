@@ -54,7 +54,7 @@ resource "aws_ssm_document" "shutdown" {
           fi
           (
           ${chomp(local.shutdown_script)}
-          ) || exit 1
+          ) 9>&- || exit 1
           : >/run/foundry-stop.requested || exit 1
         SCRIPT
         ]

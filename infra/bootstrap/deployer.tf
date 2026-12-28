@@ -316,7 +316,6 @@ data "aws_iam_policy_document" "boundary" {
     }
   }
 
-  # The party bucket (party.tf), as infra/controller.tf grants it.
   statement {
     sid       = "ListPartyExports"
     actions   = ["s3:ListBucket"]

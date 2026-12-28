@@ -143,14 +143,15 @@ function roster(actors, sheet) {
     if (id !== actor.id && actors.get(id)?.type === 'character' && !linked.has(id)) linked.set(id, actor.id);
   }
 
-  // Only a top-level character can own a companion. Ignore cycles and chains.
   const children = new Map();
+  const companionIDs = new Set();
   for (const [id, owner] of linked) {
     if (linked.has(owner)) continue;
     if (!children.has(owner)) children.set(owner, []);
     children.get(owner).push(actors.get(id));
+    companionIDs.add(id);
   }
-  const members = characters.filter(a => !linked.has(a.id) || linked.has(linked.get(a.id))).slice(0, MAX_MEMBERS);
+  const members = characters.filter(a => !companionIDs.has(a.id)).slice(0, MAX_MEMBERS);
   return members.map(member => {
     const companions = children.get(member.id) ?? [];
     companions.sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity)
@@ -219,8 +220,6 @@ async function extractParty({ world, tempDir, dataRoot = DEFAULT_DATA_ROOT,
   });
 }
 
-// The original portraits in member order, then a fixed-size JSON footer. The
-// controller finds everything from the footer, so half an export has none.
 async function writeExport({ output, ...options }) {
   const lengths = [];
   const fd = fs.openSync(output, 'wx', 0o600);
@@ -244,8 +243,6 @@ async function writeExport({ output, ...options }) {
   }
 }
 
-// node foundry-party.cjs WORLD TEMP_DIR OUTPUT [DATA_ROOT [CLASSIC_LEVEL]]
-// Prints counts only. It loads Foundry's modules, so it refuses to run as root.
 async function main([world, tempDir, output, dataRoot, classicLevelPath]) {
   try {
     if (process.getuid() === 0) throw new PartyExtractError('refuses_root');

@@ -30,7 +30,7 @@ ${shutdown_script}FOUNDRY_SHUTDOWN_SCRIPT
 then
   fail "cannot write shutdown script"
 fi
-bash "$work/shutdown" >/dev/null || fail "clean shutdown failed, no upgrade attempted"
+bash "$work/shutdown" 3>&- 9>&- >/dev/null || fail "clean shutdown failed, no upgrade attempted"
 
 inventory() {
   rpm -qa --qf '%%{NAME} %%{VERSION} %%{EPOCHNUM} %%{RELEASE} %%{ARCH}\n' |

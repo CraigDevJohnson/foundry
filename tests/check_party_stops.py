@@ -26,7 +26,8 @@ OBSERVED = Path('/observed')
 PRIVATE = ('privateMarker', 'demo-world', 'Cyan', 'HideThisOne', '00000abc', 'foundry-party-7')
 
 STUBS = {
-    'systemctl': '[ "$*" = "stop foundry.service" ] && [ "$(cat /observed/mode)" != stop-fails ]',
+    'systemctl': '[ "$*" = "stop foundry.service" ] && [ "$(cat /observed/mode)" != stop-fails ] '
+                 '&& ! flock -n /run/foundry-stop.lock true',
     'ss': '[ "$*" = "-H -ltn sport = :30000" ]',
     'sync': '[ "$*" = "-f /foundry" ] && [ "$(cat /observed/mode)" != sync-fails ]',
     'shutdown': '[ "$1 $2" = "--poweroff +1" ]',
@@ -169,7 +170,9 @@ def main(rendered):
     set_up(rendered)
     export = SBIN / 'foundry-party-export'
     source = export.read_text()
-    assert source.count('\nSECONDS = 24\n') == 1
+    limit = '\nREAD_AND_UPLOAD_SECONDS = 24\n'
+    assert source.count(limit) == 1
+    short_timeout = source.replace(limit, '\nREAD_AND_UPLOAD_SECONDS = 3\n')
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 30000), Foundry)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     written = None
@@ -181,7 +184,7 @@ def main(rendered):
             export.unlink(missing_ok=True)
             without, _, _ = stop(rendered / name, mode)
             # The time limit is real, but a check need not wait for all of it.
-            install(export, source.replace('\nSECONDS = 24\n', '\nSECONDS = 3\n') if mode == 'hangs' else source)
+            install(export, short_timeout if mode == 'hangs' else source)
             result, events, seconds = stop(rendered / name, mode)
             label = f'{name} {mode} {phase}'
             assert result == without, (label, result, without)

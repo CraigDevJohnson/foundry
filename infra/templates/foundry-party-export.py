@@ -19,27 +19,23 @@ import tempfile
 import time
 
 
-# infra/host.tf fills this in.
 BUCKET = '@PARTY_BUCKET@'
-# With the status read, the last kill and the journal, a stop waits under 30.
-SECONDS = 24
-# Checks run this without root, against a copy of the host's tree.
-ROOT = os.environ.get('PARTY_ROOT', '') if os.geteuid() else ''
+READ_AND_UPLOAD_SECONDS = 24
+TEST_ROOT = os.environ.get('PARTY_ROOT', '') if os.geteuid() != 0 else ''
 
 
 def report(outcome):
-    subprocess.run([ROOT + '/usr/bin/logger', '-t', 'foundry-party', outcome], timeout=1,
+    subprocess.run([TEST_ROOT + '/usr/bin/logger', '-t', 'foundry-party', outcome], timeout=1,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def open_world():
-    sampler = runpy.run_path(ROOT + '/usr/local/sbin/foundry-users')
+    sampler = runpy.run_path(TEST_ROOT + '/usr/local/sbin/foundry-users')
     return sampler['users_and_world']()[1]
 
 
 def run(command, work, deadline, output=subprocess.DEVNULL):
-    # Never root: the reader loads Foundry's own modules from the data volume.
-    account = {} if os.geteuid() else {'user': 'foundry', 'group': 'foundry', 'extra_groups': []}
+    account = {} if os.geteuid() != 0 else {'user': 'foundry', 'group': 'foundry', 'extra_groups': []}
     child = subprocess.Popen(
         command, cwd=work, env={'PATH': os.defpath, 'HOME': '/nonexistent', 'AWS_PAGER': ''},
         stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
@@ -47,7 +43,6 @@ def run(command, work, deadline, output=subprocess.DEVNULL):
     try:
         return child.wait(timeout=max(0, deadline - time.monotonic()))
     finally:
-        # Stopping only the child would leave its own children running.
         try:
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -55,30 +50,41 @@ def run(command, work, deadline, output=subprocess.DEVNULL):
         child.wait(timeout=1)
 
 
+class ExportInterrupted(Exception):
+    pass
+
+
+def interrupted(signum, frame):
+    raise ExportInterrupted
+
+
 def export(world):
-    deadline = time.monotonic() + SECONDS
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+    deadline = time.monotonic() + READ_AND_UPLOAD_SECONDS
     outcome = 'not published'
     try:
-        # Not /tmp: it is in memory, and the portraits can be large.
-        with tempfile.TemporaryFile(dir=ROOT + '/var/tmp') as counts, \
-                tempfile.TemporaryDirectory(prefix='foundry-party-', dir=ROOT + '/var/tmp') as work:
-            if not os.geteuid():
+        # Amazon Linux mounts /tmp in memory. Keep the original images on disk.
+        with tempfile.TemporaryFile(dir=TEST_ROOT + '/var/tmp') as counts, \
+                tempfile.TemporaryDirectory(prefix='foundry-party-', dir=TEST_ROOT + '/var/tmp') as work:
+            if os.geteuid() == 0:
                 shutil.chown(work, 'foundry', 'foundry')
             staged = work + '/export'
-            read = run([ROOT + '/usr/bin/node-24', ROOT + '/usr/local/sbin/foundry-party.cjs', world, work, staged,
-                        ROOT + '/foundry/foundrydata/Data',
-                        ROOT + '/foundry/foundryvtt/node_modules/classic-level'], work, deadline, counts)
+            read = run([TEST_ROOT + '/usr/bin/node-24', TEST_ROOT + '/usr/local/sbin/foundry-party.cjs',
+                        world, work, staged, TEST_ROOT + '/foundry/foundrydata/Data',
+                        TEST_ROOT + '/foundry/foundryvtt/node_modules/classic-level'], work, deadline, counts)
             counts.seek(0)
             found = re.fullmatch(rb'members=\d{1,2} companions=\d{1,2} portraits=\d{1,2}\n', counts.read(100))
             if read == 0 and found:
-                # S3 can finish an upload whose answer never arrives.
                 outcome = 'upload unconfirmed'
-                if run([ROOT + '/usr/bin/aws', 's3', 'cp', staged, f's3://{BUCKET}/exports/current/{world}',
+                if run([TEST_ROOT + '/usr/bin/aws', 's3', 'cp', staged, f's3://{BUCKET}/exports/current/{world}',
                         '--region', 'us-west-2', '--content-type', 'application/octet-stream',
                         '--only-show-errors'], work, deadline) == 0:
                     outcome = 'published ' + found[0].decode().strip()
     except subprocess.TimeoutExpired:
         outcome += ', out of time'
+    except ExportInterrupted:
+        outcome += ', interrupted'
     except Exception:
         outcome += ', internal error'
     report(outcome)
@@ -102,5 +108,4 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except Exception:
-        # A traceback could show private data.
         sys.exit(1)

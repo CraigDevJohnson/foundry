@@ -8,7 +8,6 @@ locals {
   party_bucket_arn = "arn:aws:s3:::${local.party_bucket}"
 }
 
-# Never versioned: a replaced or removed export must not stay readable.
 resource "aws_s3_bucket" "party" {
   bucket = local.party_bucket
 
@@ -44,9 +43,6 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "party" {
   }
 }
 
-# exports/current/ has no expiry: a world keeps its export until the host
-# replaces it or an operator removes it. The controllers can make the small
-# portraits again from the current export.
 resource "aws_s3_bucket_lifecycle_configuration" "party" {
   bucket = aws_s3_bucket.party.bucket
 
