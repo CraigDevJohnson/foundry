@@ -9,6 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ec2 v1.355.1
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.86.1
 	github.com/aws/smithy-go v1.31.0
+	golang.org/x/image v0.49.0
 )
 
 require (
