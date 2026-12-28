@@ -110,9 +110,9 @@ resource "aws_cloudwatch_log_group" "controller" {
 }
 
 # Least privilege (G7): the function writes its own log group, reads the
-# host's state, starts the host and sends it the parameterless foundry-stop
-# document. It can't stop the instance through EC2 or run anything else on the
-# host.
+# host's state, starts the host, sends it the parameterless foundry-stop
+# document, reads the party exports and keeps small portraits beside them. It
+# can't stop the instance through EC2 or run anything else on the host.
 data "aws_iam_policy_document" "controller" {
   for_each = local.site_environments
 
@@ -176,6 +176,33 @@ data "aws_iam_policy_document" "controller" {
       values   = ["false"]
     }
   }
+
+  # The party exports, which both controllers serve while the host is off. The
+  # only thing a controller writes is a small copy of a portrait. The boundary
+  # repeats these three grants (bootstrap/deployer.tf).
+  statement {
+    sid       = "ListPartyExports"
+    actions   = ["s3:ListBucket"]
+    resources = [local.party_bucket_arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["exports/*"]
+    }
+  }
+
+  statement {
+    sid       = "ReadPartyExports"
+    actions   = ["s3:GetObject"]
+    resources = ["${local.party_bucket_arn}/exports/*"]
+  }
+
+  statement {
+    sid       = "CacheSmallPortraits"
+    actions   = ["s3:PutObject"]
+    resources = ["${local.party_bucket_arn}/exports/small/*"]
+  }
 }
 
 resource "aws_iam_role_policy" "controller" {
@@ -232,6 +259,7 @@ resource "aws_lambda_function" "controller" {
       # Requests this role signed name the Member who asked for a start or
       # stop, which the function logs.
       FOUNDRY_SITE_ROLE_ARN = local.controller_site_role_arns[each.key]
+      FOUNDRY_PARTY_BUCKET  = local.party_bucket
     }
   }
 

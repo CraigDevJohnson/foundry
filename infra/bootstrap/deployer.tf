@@ -146,8 +146,9 @@ data "aws_iam_openid_connect_provider" "github" {
 }
 
 # ---------------------------------------------------------------------------
-# The controllers share this boundary. Keep snapshot grants conditional on
-# the Host control role even if a future deploy broadens an inline policy.
+# The controllers and the Host control role share this boundary. Keep snapshot
+# grants conditional on Host control, and party grants on the controllers, even
+# if a future deploy broadens an inline policy.
 
 data "aws_iam_policy_document" "boundary" {
   statement {
@@ -312,6 +313,49 @@ data "aws_iam_policy_document" "boundary" {
       test     = "Null"
       variable = "aws:TagKeys"
       values   = ["false"]
+    }
+  }
+
+  # The party bucket (party.tf), as infra/controller.tf grants it.
+  statement {
+    sid       = "ListPartyExports"
+    actions   = ["s3:ListBucket"]
+    resources = [local.party_bucket_arn]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = local.controller_role_arns
+    }
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["exports/*"]
+    }
+  }
+
+  statement {
+    sid       = "ReadPartyExports"
+    actions   = ["s3:GetObject"]
+    resources = ["${local.party_bucket_arn}/exports/*"]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = local.controller_role_arns
+    }
+  }
+
+  statement {
+    sid       = "CacheSmallPortraits"
+    actions   = ["s3:PutObject"]
+    resources = ["${local.party_bucket_arn}/exports/small/*"]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = local.controller_role_arns
     }
   }
 }

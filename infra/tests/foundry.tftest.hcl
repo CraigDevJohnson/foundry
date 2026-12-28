@@ -169,7 +169,7 @@ run "host_role_is_least_privilege" {
   }
 
   assert {
-    condition = length(data.aws_iam_policy_document.host.statement) == 2 && anytrue([
+    condition = length(data.aws_iam_policy_document.host.statement) == 3 && anytrue([
       for s in data.aws_iam_policy_document.host.statement :
       s.actions == toset(["ec2:CreateTags"]) &&
       s.resources == toset(["arn:aws:ec2:us-west-2:793680745829:instance/*"]) &&
@@ -185,6 +185,23 @@ run "host_role_is_least_privilege" {
       ])
     ])
     error_message = "The host may publish only the users and world tags on its own Foundry instance."
+  }
+
+  # The condition is ArnLike on any instance here, never one instance's ID: a
+  # rebuild must keep working without a change to this role.
+  assert {
+    condition = jsonencode([
+      for s in data.aws_iam_policy_document.host.statement : {
+        actions    = sort(s.actions)
+        resources  = sort(s.resources)
+        conditions = [for c in s.condition : [c.test, c.variable, c.values]]
+      } if anytrue([for a in s.actions : startswith(a, "s3:")])
+      ]) == jsonencode([{
+        actions    = ["s3:DeleteObject", "s3:PutObject"]
+        resources  = ["arn:aws:s3:::foundry-party-793680745829/exports/current/*"]
+        conditions = [["ArnLike", "ec2:SourceInstanceARN", ["arn:aws:ec2:us-west-2:793680745829:instance/*"]]]
+    }])
+    error_message = "The host may only write and delete under exports/current/, from an instance in this account and Region: no read, no listing and no small portraits."
   }
 
   assert {
@@ -809,9 +826,12 @@ run "controller_role_is_least_privilege" {
         "ec2:StartInstances",
         "ssm:SendCommand",
         "ec2:CreateTags",
-      ]) && length(d.statement) == 5
+        "s3:ListBucket",
+        "s3:GetObject",
+        "s3:PutObject",
+      ]) && length(d.statement) == 8
     ])
-    error_message = "The controller role grants exactly its log writes, the three reads, ec2:StartInstances, ssm:SendCommand and ec2:CreateTags: no EC2 stop, no parameter reads and no command listing."
+    error_message = "The controller role grants exactly its log writes, the three reads, ec2:StartInstances, ssm:SendCommand, ec2:CreateTags and the party exports: no EC2 stop, no parameter reads, no command listing and no S3 delete."
   }
 
   assert {
@@ -831,6 +851,35 @@ run "controller_role_is_least_privilege" {
       )
     ])
     error_message = "The controller may tag only the Foundry host, and only with the two stop tags and the idle timer."
+  }
+
+  assert {
+    condition = alltrue([
+      for d in data.aws_iam_policy_document.controller : jsonencode([
+        for s in d.statement : {
+          actions    = sort(s.actions)
+          resources  = sort(s.resources)
+          conditions = [for c in s.condition : [c.test, c.variable, c.values]]
+        } if anytrue([for a in s.actions : startswith(a, "s3:")])
+        ]) == jsonencode([
+        {
+          actions    = ["s3:ListBucket"]
+          resources  = ["arn:aws:s3:::foundry-party-793680745829"]
+          conditions = [["StringLike", "s3:prefix", ["exports/*"]]]
+        },
+        {
+          actions    = ["s3:GetObject"]
+          resources  = ["arn:aws:s3:::foundry-party-793680745829/exports/*"]
+          conditions = []
+        },
+        {
+          actions    = ["s3:PutObject"]
+          resources  = ["arn:aws:s3:::foundry-party-793680745829/exports/small/*"]
+          conditions = []
+        },
+      ])
+    ])
+    error_message = "Each controller may list and read only exports/ in the party bucket, and write only under exports/small/, never the current export."
   }
 
   assert {
@@ -901,9 +950,10 @@ run "controller_watches_the_host" {
         FOUNDRY_INSTANCE_ID   = "i-0123456789abcdef0"
         FOUNDRY_HTTPS_URL     = "https://foundry.craigdevjohnson.com/join"
         FOUNDRY_SITE_ROLE_ARN = "arn:aws:iam::793680745829:role/site-${environment}-server"
+        FOUNDRY_PARTY_BUCKET  = "foundry-party-793680745829"
       })
     ])
-    error_message = "The controller gets the Region, the host's instance ID, Foundry's /join page and its own environment's site role, and nothing else."
+    error_message = "The controller gets the Region, the host's instance ID, Foundry's /join page, its own environment's site role and the party bucket, and nothing else."
   }
 
   assert {

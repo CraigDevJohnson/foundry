@@ -41,6 +41,10 @@ locals {
   # The host's sampler writes these on its own instance, in one call.
   sampler_tag_keys = ["foundry:users", "foundry:world"]
 
+  # The party exports' private bucket, which infra/bootstrap makes (party.tf).
+  party_bucket     = "foundry-party-${local.workloads_account_id}"
+  party_bucket_arn = "arn:aws:s3:::${local.party_bucket}"
+
   # Workloads us-west-2 alerts topic, owned by aws-setup (aws-design §7).
   alerts_topic_arn = "arn:aws:sns:${local.region}:${local.workloads_account_id}:alerts"
 }
@@ -85,9 +89,10 @@ resource "aws_iam_role_policy_attachments_exclusive" "host" {
   depends_on = [aws_iam_role_policy_attachment.host]
 }
 
-# Reads only Foundry's own parameters. There is no KMS statement: SSM decrypts
-# SecureStrings under the account's aws/ssm key for any account principal, so
-# the path scope is the control (aws-design §6.2). Never widen it to *.
+# Reads only Foundry's own parameters, tags its own instance and writes the
+# current party export. There is no KMS statement: SSM decrypts SecureStrings
+# under the account's aws/ssm key for any account principal, so the path scope
+# is the control (aws-design §6.2). Never widen it to *.
 data "aws_iam_policy_document" "host" {
   statement {
     sid = "ReadFoundryParameters"
@@ -129,6 +134,21 @@ data "aws_iam_policy_document" "host" {
       test     = "Null"
       variable = "aws:TagKeys"
       values   = ["false"]
+    }
+  }
+
+  # Only from an instance in this account and Region. The instance ID isn't
+  # pinned, because the deploy role rebuilds the host but can't change this
+  # policy, and ec2:InstanceID isn't in an S3 request.
+  statement {
+    sid       = "PublishPartyExport"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${local.party_bucket_arn}/exports/current/*"]
+
+    condition {
+      test     = "ArnLike"
+      variable = "ec2:SourceInstanceARN"
+      values   = ["arn:aws:ec2:${local.region}:${local.workloads_account_id}:instance/*"]
     }
   }
 }

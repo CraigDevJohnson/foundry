@@ -10,6 +10,7 @@ provider "aws" {
 
   endpoints {
     iam = "http://127.0.0.1:1"
+    s3  = "http://127.0.0.1:1"
     sts = "http://127.0.0.1:1"
   }
 }
@@ -60,10 +61,40 @@ override_resource {
   target = aws_iam_role.host_control
 }
 
+override_resource {
+  target = aws_s3_bucket.party
+}
+
+override_resource {
+  target = aws_s3_bucket_public_access_block.party
+}
+
+override_resource {
+  target = aws_s3_bucket_ownership_controls.party
+}
+
+override_resource {
+  target = aws_s3_bucket_server_side_encryption_configuration.party
+}
+
+override_resource {
+  target = aws_s3_bucket_lifecycle_configuration.party
+}
+
+override_resource {
+  target = aws_s3_bucket_policy.party
+}
+
 run "policy_sizes" {
   # The deployer's policy includes the boundary ARN, which the override
   # supplies only at apply time.
   command = apply
+
+  # The test destroys what it applies, and the party bucket refuses that
+  # (prevent_destroy). Neither policy needs the bucket.
+  plan_options {
+    target = [aws_iam_role_policy.deployer, aws_iam_policy.boundary]
+  }
 
   assert {
     condition     = length(replace(data.aws_iam_policy_document.deployer.json, "/\\s/", "")) <= 9900
