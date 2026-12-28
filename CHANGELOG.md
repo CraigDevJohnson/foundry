@@ -6,6 +6,8 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- Claude Code asks when a local AWS MCP call selects `workloads-admin`.
+  Routine inspection uses `workloads-readonly` by default.
 - Both [status routes](docs/status-api.md#the-open-world) can now say when
   Foundry is on with no game open. The optional `checks.no_world` flag lets
   The Lobby hide the join link without changing `ready` or `join_url` (#108).
