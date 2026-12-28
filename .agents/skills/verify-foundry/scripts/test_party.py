@@ -1,4 +1,4 @@
-"""Offline tests of the S3 stand-in and of --expect-portrait.
+"""Offline tests of the S3 stand-in and of the controller response checks.
 
 A plain HTTP client asks the endpoint that the controllers' SDK asks. Needs
 Python 3.9 or newer and Go. From the repository root:
@@ -18,6 +18,7 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 import urllib.parse
 import xml.etree.ElementTree as ElementTree
 import zlib
@@ -265,6 +266,56 @@ class PartyTest(unittest.TestCase):
         self.assertEqual(len(self.failed(colors, self.portrait(1))), 4)
         self.assertEqual(self.failed(colors, tall), ['the portrait is a whole JPEG'])
         self.assertEqual(self.failed(colors, self.portrait(0), False), ['the portrait came base64-encoded'])
+
+    def check_response(self, command, content, *checks, binary=False):
+        kind = 'image/jpeg' if binary else 'application/json'
+        self.app.world.party.store(CURRENT, content, kind, export='test-1')
+        path = '/%s/%s' % (party.BUCKET, CURRENT)
+        args = control.parser().parse_args([command, 'GET', path, '--expect-status', '200', *checks])
+        reply = {'statusCode': 200, 'headers': {'Content-Type': kind}, 'isBase64Encoded': binary,
+                 'body': base64.b64encode(content).decode() if binary else content.decode()}
+        with mock.patch.object(control.Run, 'select') as select, mock.patch.object(control, 'Window') as window:
+            run = select.return_value
+            run.record = {'ports': {'controller': self.server.server_address[1]}}
+            run.control.return_value = {'result': {'kind': 'response', 'body': json.dumps(reply)}}
+            window.return_value.refused.return_value = []
+            window.return_value.lines.return_value = []
+            code = args.handler(args)
+            lines = run.step.call_args.args[3]
+        return code, lines[lines.index('<') + 1]
+
+    def test_response_checks_use_the_whole_body_even_when_the_display_is_hidden(self):
+        name = 'Brindle\u200d Oakhollow'
+        content = json.dumps({'name': name, 'code': 'ok', 'state': 'ready', 'checks': {'host': 'running'}},
+                             ensure_ascii=False).encode()
+        for command in ('request', 'invoke'):
+            with self.subTest(command=command):
+                code, shown = self.check_response(command, content, '--expect-body', 'Oakhollow',
+                                                  '--expect-absent', 'sha256 ', '--expect-code', 'ok',
+                                                  '--expect-state', 'ready', '--expect-checks', 'host=running')
+                self.assertEqual(code, 0)
+                self.assertIn('bytes that are not text, sha256', shown)
+                self.assertNotIn(name, shown)
+                self.assertEqual(self.check_response(command, content, '--expect-absent', 'Oakhollow')[0], 1)
+
+    def test_binary_body_checks_find_private_text_without_printing_the_picture(self):
+        content = b'\xff\xd8\xff' + party.PRIVATE_TEXT.encode() + b'\xff\xd9'
+        for command in ('request', 'invoke'):
+            with self.subTest(command=command):
+                code, shown = self.check_response(command, content, '--expect-absent', party.PRIVATE_TEXT, binary=True)
+                self.assertEqual(code, 1)
+                self.assertIn('bytes that are not text, sha256', shown)
+                self.assertNotIn(party.PRIVATE_TEXT, shown)
+                self.assertEqual(self.check_response(command, content, '--expect-absent', 'sha256 ', binary=True)[0], 0)
+
+    def test_checks_search_past_the_display_limit(self):
+        content = json.dumps({'padding': 'x' * 5000, 'tail': 'Oakhollow'}).encode()
+        for command in ('request', 'invoke'):
+            with self.subTest(command=command):
+                code, shown = self.check_response(command, content, '--expect-body', 'Oakhollow')
+                self.assertEqual(code, 0)
+                self.assertNotIn('Oakhollow', shown)
+                self.assertEqual(self.check_response(command, content, '--expect-absent', 'Oakhollow')[0], 1)
 
     def test_binary_never_reaches_the_evidence(self):
         portrait = self.portrait()
