@@ -1,0 +1,11 @@
+{
+  "name": "foundry-party-extractor-tests",
+  "private": true,
+  "description": "Offline extraction tests for infra/templates/foundry-party.cjs against classic-level",
+  "scripts": {
+    "test": "node --test foundry-party.test.cjs"
+  },
+  "devDependencies": {
+    "classic-level": "3.0.0"
+  }
+}
