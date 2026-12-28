@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const zlib = require('node:zlib');
+const { spawnSync } = require('node:child_process');
 const { ClassicLevel } = require('classic-level');
 
 const {
@@ -13,59 +13,10 @@ const {
   PartyExtractError,
   extractParty,
 } = require('../../infra/templates/foundry-party.cjs');
+const { drawPng, drawJpeg, drawWebp } = require('./pictures.cjs');
+const { writeWorld, PICTURES, PRIVATE } = require('./world.cjs');
 
 const CLASSIC_LEVEL_PATH = path.dirname(require.resolve('classic-level/package.json'));
-
-function pngChunk(type, data) {
-  const typeBuf = Buffer.from(type, 'ascii');
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32BE(data.length, 0);
-  const crcInput = Buffer.concat([typeBuf, data]);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(zlib.crc32(crcInput), 0);
-  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
-}
-
-function drawPng(width, height, rgba) {
-  const sig = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
-
-  const stride = 1 + width * 4;
-  const raw = Buffer.alloc(stride * height);
-  for (let y = 0; y < height; y++) {
-    const row = y * stride;
-    raw.fill(Buffer.from(rgba), row + 1, row + stride);
-  }
-  const idat = zlib.deflateSync(raw);
-  return Buffer.concat([
-    sig,
-    pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', idat),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-}
-
-// Valid 1x1 baseline JPEG (SOI, DQT, SOF0, DHT, SOS, entropy, EOI).
-function drawJpeg() {
-  return Buffer.from(
-    '/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/' +
-    'wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/' +
-    '2gAIAQEAAD8AVN//2Q==',
-    'base64',
-  );
-}
-
-// Valid 1x1 lossless WebP (RIFF/WEBP/VP8L).
-function drawWebp() {
-  return Buffer.from(
-    'UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
-    'base64',
-  );
-}
 
 async function createWorld(t, world, entries) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'foundry-party-test-'));
@@ -637,4 +588,81 @@ test('streams portraits synchronously and stops immediately on callback error or
   );
   assert.deepEqual(seen, ['m1']);
   assert.deepEqual(fs.readdirSync(tempDir), []);
+});
+
+const READER = path.join(__dirname, '../../infra/templates/foundry-party.cjs');
+const FOOTER_BYTES = 65_536;
+
+async function runReader(t, phase, change) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'foundry-party-cli-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const data = path.join(root, 'Data');
+  await writeWorld(data, 'demo-world', phase);
+  change?.(data);
+  const work = path.join(root, 'work');
+  fs.mkdirSync(work);
+  const output = path.join(work, 'export');
+  const result = spawnSync(process.execPath, [READER, 'demo-world', work, output, data, CLASSIC_LEVEL_PATH],
+    { encoding: 'utf8', env: {} });
+  return { result, work, output };
+}
+
+function readExport(file) {
+  const blob = fs.readFileSync(file);
+  const footer = blob.subarray(-FOOTER_BYTES).toString('utf8');
+  assert.match(footer, /^\{.*\} +$/);
+  return { blob, originals: blob.subarray(0, -FOOTER_BYTES), ...JSON.parse(footer) };
+}
+
+test('the command writes the originals in order, then the fixed-size footer', async (t) => {
+  const { result, work, output } = await runReader(t, 'full');
+  assert.deepEqual([result.status, result.stdout, result.stderr], [0, 'members=2 companions=2 portraits=3\n', '']);
+  assert.deepEqual(fs.readdirSync(work), ['export']);
+  assert.equal(fs.statSync(output).mode & 0o777, 0o600);
+
+  const { blob, originals, manifest, lengths, ...rest } = readExport(output);
+  assert.deepEqual(rest, {});
+  assertExactKeys(manifest, ['export', 'exported_at', 'members']);
+  assert.match(manifest.export, /^[a-z0-9-]{1,40}$/);
+  assert.match(manifest.exported_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  assert.ok(Math.abs(Date.parse(manifest.exported_at) - Date.now()) < 60_000);
+  assert.deepEqual(manifest.members, [
+    { id: 'm1', name: 'Cyan River', portrait: true, summary: 'Level 5 dwarf cleric',
+      companions: [{ id: 'm1c1', name: 'Echo', portrait: true }] },
+    { id: 'm2', name: 'Test Pine', portrait: false,
+      companions: [{ id: 'm2c1', name: 'Twill', portrait: true }] },
+  ]);
+  assert.deepEqual(lengths, [PICTURES.member, PICTURES.eidolon, PICTURES.familiar].map(p => p.length));
+  assert.ok(originals.equals(Buffer.concat([PICTURES.member, PICTURES.eidolon, PICTURES.familiar])));
+  for (const secret of PRIVATE) assert.ok(!blob.includes(secret), secret);
+
+  const again = await runReader(t, 'full');
+  assert.notEqual(readExport(again.output).manifest.export, manifest.export);
+});
+
+test('the command writes an empty party for an empty or missing Party sheet', async (t) => {
+  for (const phase of ['empty', 'absent']) {
+    const { result, output } = await runReader(t, phase);
+    assert.deepEqual([result.status, result.stdout], [0, 'members=0 companions=0 portraits=0\n']);
+    const { originals, manifest, lengths } = readExport(output);
+    assert.deepEqual([originals.length, manifest.members, lengths], [0, [], []]);
+  }
+});
+
+test('the command fails with a fixed code and no footer when the world cannot be read', async (t) => {
+  const { result, work, output } = await runReader(t, 'full', data => {
+    const actors = path.join(data, 'worlds/demo-world/data/actors');
+    fs.writeFileSync(path.join(actors, 'CURRENT'), 'MANIFEST-privateMarker\n');
+  });
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', 'unreadable_actors_db\n']);
+  assert.deepEqual(fs.readdirSync(work), ['export']);
+  assert.equal(fs.statSync(output).size, 0);
+});
+
+test('the command never replaces a file or prints a system error', async (t) => {
+  const { output, work } = await runReader(t, 'empty');
+  const before = fs.readFileSync(output);
+  const result = spawnSync(process.execPath, [READER, 'demo-world', work, output], { encoding: 'utf8', env: {} });
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', 'export_failed\n']);
+  assert.ok(fs.readFileSync(output).equals(before));
 });

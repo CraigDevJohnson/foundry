@@ -28,11 +28,16 @@ locals {
   # label and UUID and must never be taken for /foundry.
   data_volume_device = "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(aws_ebs_volume.data.id, "-", "")}"
 
+  # The export runs on the host at shutdown and uploads to the party bucket.
+  party_export_script = replace(file("${path.module}/templates/foundry-party-export.py"), "@PARTY_BUCKET@", local.party_bucket)
+
   user_data = templatefile("${path.module}/templates/user-data.sh", {
     node_bin           = local.node_bin
     foundry_unit       = local.foundry_unit
     proxy_options      = file("${path.module}/templates/foundry-proxy-options.py")
     user_sampler       = file("${path.module}/templates/foundry-users.py")
+    party_reader       = file("${path.module}/templates/foundry-party.cjs")
+    party_export       = local.party_export_script
     proxy_setup        = file("${path.module}/templates/foundry-proxy-setup.sh")
     cert_deploy        = file("${path.module}/templates/foundry-cert-deploy.sh")
     data_volume_device = local.data_volume_device
@@ -246,11 +251,13 @@ resource "aws_instance" "host" {
           "templates/foundry-proxy-options.py" = "PROXY_OPTIONS"
           "templates/foundry-proxy-setup.sh"   = "PROXY"
           "templates/foundry-users.py"         = "USERS"
+          "templates/foundry-party.cjs"        = "PARTY"
+          "templates/foundry-party-export.py"  = "PARTY_EXPORT"
           "templates/foundry-cert-deploy.sh"   = "HOOK"
         } :
         endswith(file("${path.module}/${script}"), "\n") && !can(regex("(?m)^${terminator}$", file("${path.module}/${script}")))
       ])
-      error_message = "Each script embedded in templates/user-data.sh must end with a newline and must not contain its own heredoc terminator (PROXY_OPTIONS, PROXY, USERS or HOOK) on a line by itself."
+      error_message = "Each script embedded in templates/user-data.sh must end with a newline and must not contain its own heredoc terminator (PROXY_OPTIONS, PROXY, USERS, PARTY, PARTY_EXPORT or HOOK) on a line by itself."
     }
   }
 

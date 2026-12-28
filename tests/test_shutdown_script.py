@@ -11,6 +11,25 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'infra/templates/foundry-shutdown
 STOP = 'systemctl stop foundry.service'
 PORT = 'ss -H -ltn sport = :30000'
 SYNC = 'sync -f /foundry'
+PARTY = '/usr/local/sbin/foundry-party-export'
+
+# Stands in for the party export. It fails the way the test's scenario names,
+# always with output that must not reach the stop's.
+PARTY_DOUBLE = r'''#!/bin/sh
+echo "party $*" >>calls
+echo private >&2
+case "$scenario:$1" in
+  party-noworld:world) exit 0 ;;
+  party-world-fails:world) echo demo-world; exit 1 ;;
+  party-world-killed:world) echo demo-world; kill -KILL $$ ;;
+  *:world) echo demo-world; exit 0 ;;
+esac
+echo private
+case "$scenario" in
+  party-fails) exit 1 ;;
+  party-killed) kill -KILL $$ ;;
+esac
+'''
 
 # Bash reads this before running the script. PATH contains only tr and readlink.
 DOUBLES = r'''
@@ -91,13 +110,16 @@ class ShutdownScriptTests(unittest.TestCase):
         # Check before Bash can expand a host glob or bypass the private PATH.
         source = '\n'.join(line for line in SCRIPT.read_text().splitlines()
                            if not line.lstrip().startswith('#'))
+        self.assertEqual(source.count(PARTY), 1)
+        source = source.replace(PARTY, '')
         self.assertNotRegex(source, r'/s?bin/')
         self.assertNotIn('/proc/', source)
         log = self.directory / 'calls'
         log.write_text('')
         result = subprocess.run(
             [self.bash, SCRIPT], cwd=self.directory, timeout=5, capture_output=True, text=True,
-            env={'PATH': './bin', 'BASH_ENV': './doubles', 'PROC_ROOT': './proc', 'scenario': scenario},
+            env={'PATH': './bin', 'BASH_ENV': './doubles', 'PROC_ROOT': './proc', 'scenario': scenario,
+                 'PARTY_EXPORT': './party-export'},
         )
         self.assertEqual(result.returncode, 1 if error else 0, result.stderr)
         self.assertEqual(log.read_text().splitlines(), calls, result.stderr)
@@ -105,8 +127,13 @@ class ShutdownScriptTests(unittest.TestCase):
             self.assertIn(error, result.stderr)
             self.assertNotIn('Foundry is stopped', result.stdout)
         else:
-            self.assertIn('Foundry is stopped', result.stdout)
+            self.assertEqual((result.stdout, result.stderr), ('Foundry is stopped\n', ''))
         return result.stderr
+
+    def install_party_double(self, mode=0o755):
+        script = self.directory / 'party-export'
+        script.write_text(PARTY_DOUBLE)
+        script.chmod(mode)
 
     def test_clean_stop_syncs_the_data_volume(self):
         self.process(('node', '/srv/app/main.js'), exe='/usr/bin/node (deleted)')
@@ -208,6 +235,36 @@ class ShutdownScriptTests(unittest.TestCase):
     def test_listener_blocks_shutdown(self):
         self.shutdown([STOP, PORT, 'sleep 1', PORT, 'sleep 1'],
                       'Listening on port 30000', scenario='listener')
+
+    def test_party_is_exported_only_after_the_sync(self):
+        self.install_party_double()
+        self.process()
+        self.shutdown(['party world', STOP, PORT, SYNC, 'party export demo-world'])
+
+    def test_party_export_cannot_change_a_clean_stop(self):
+        self.install_party_double()
+        self.process()
+        for scenario in ('party-fails', 'party-killed'):
+            with self.subTest(scenario=scenario):
+                self.shutdown(['party world', STOP, PORT, SYNC, 'party export demo-world'], scenario=scenario)
+        for scenario in ('party-noworld', 'party-world-fails', 'party-world-killed'):
+            with self.subTest(scenario=scenario):
+                self.shutdown(['party world', STOP, PORT, SYNC], scenario=scenario)
+        self.install_party_double(mode=0o644)
+        self.shutdown([STOP, PORT, SYNC])
+
+    def test_a_failed_stop_exports_no_party(self):
+        self.install_party_double()
+        self.process()
+        world = 'party world'
+        for scenario, calls, error in (
+            ('systemctl', [STOP], 'systemctl stop foundry.service failed'),
+            ('ss', [STOP, PORT], 'Could not check port 30000'),
+            ('listener', [STOP, PORT, 'sleep 1', PORT, 'sleep 1'], 'Listening on port 30000'),
+            ('sync', [STOP, PORT, SYNC], 'sync of /foundry failed'),
+        ):
+            with self.subTest(scenario=scenario):
+                self.assertNotIn('private', self.shutdown([world, *calls], error, scenario))
 
     def test_command_failures_leave_host_running(self):
         self.shutdown([STOP], 'systemctl stop foundry.service failed', scenario='systemctl')

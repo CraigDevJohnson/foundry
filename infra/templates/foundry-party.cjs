@@ -1,5 +1,6 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -7,6 +8,7 @@ const MAX_MEMBERS = 12;
 const MAX_COMPANIONS = 4;
 const MAX_TEXT_LENGTH = 80;
 const MAX_PORTRAIT_BYTES = 12_000_000;
+const FOOTER_BYTES = 65_536;
 const DEFAULT_DATA_ROOT = '/foundry/foundrydata/Data';
 const DEFAULT_CLASSIC_LEVEL_PATH = '/foundry/foundryvtt/node_modules/classic-level';
 
@@ -217,4 +219,45 @@ async function extractParty({ world, tempDir, dataRoot = DEFAULT_DATA_ROOT,
   });
 }
 
-module.exports = { extractParty, PartyExtractError, MAX_MEMBERS, MAX_COMPANIONS, MAX_TEXT_LENGTH, MAX_PORTRAIT_BYTES };
+// The original portraits in member order, then a fixed-size JSON footer. The
+// controller finds everything from the footer, so half an export has none.
+async function writeExport({ output, ...options }) {
+  const lengths = [];
+  const fd = fs.openSync(output, 'wx', 0o600);
+  try {
+    const members = await extractParty({
+      ...options,
+      onPortrait({ bytes }) {
+        fs.writeFileSync(fd, bytes);
+        lengths.push(bytes.length);
+      },
+    });
+    const manifest = { export: randomUUID(), exported_at: new Date().toISOString().slice(0, 19) + 'Z', members };
+    const footer = Buffer.alloc(FOOTER_BYTES, ' ');
+    const json = Buffer.from(JSON.stringify({ manifest, lengths }));
+    if (json.length > FOOTER_BYTES) throw new PartyExtractError('manifest_too_large');
+    json.copy(footer);
+    fs.writeFileSync(fd, footer);
+    return { members: members.length, companions: members.flatMap(m => m.companions).length, portraits: lengths.length };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// node foundry-party.cjs WORLD TEMP_DIR OUTPUT [DATA_ROOT [CLASSIC_LEVEL]]
+// Prints counts only. It loads Foundry's modules, so it refuses to run as root.
+async function main([world, tempDir, output, dataRoot, classicLevelPath]) {
+  try {
+    if (process.getuid() === 0) throw new PartyExtractError('refuses_root');
+    if (!output) throw new PartyExtractError('invalid_options');
+    const counts = await writeExport({ world, tempDir, output, dataRoot, classicLevelPath });
+    console.log(Object.entries(counts).map(([name, count]) => name + '=' + count).join(' '));
+  } catch (err) {
+    console.error(err instanceof PartyExtractError ? err.code : 'export_failed');
+    process.exitCode = 1;
+  }
+}
+
+if (require.main === module) main(process.argv.slice(2));
+
+module.exports = { extractParty, writeExport, PartyExtractError, MAX_MEMBERS, MAX_COMPANIONS, MAX_TEXT_LENGTH, MAX_PORTRAIT_BYTES };

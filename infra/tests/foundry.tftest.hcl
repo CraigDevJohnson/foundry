@@ -560,6 +560,8 @@ run "host_control_role_is_least_privilege" {
           proxy_options = file("templates/foundry-proxy-options.py")
           proxy_setup   = file("templates/foundry-proxy-setup.sh")
           user_sampler  = file("templates/foundry-users.py")
+          party_reader  = file("templates/foundry-party.cjs")
+          party_export  = replace(file("templates/foundry-party-export.py"), "@PARTY_BUCKET@", "foundry-party-793680745829")
           cert_deploy   = file("templates/foundry-cert-deploy.sh")
         })
       ] &&
@@ -660,6 +662,28 @@ run "host_installs_the_sampler" {
       ] : strcontains(file("templates/foundry-proxy-setup.sh"), "\n${line}\n")])
     )
     error_message = "First boot and Proxy must install the same sampler, with a runtime directory kept between runs, before enabling its unprivileged timer."
+  }
+}
+
+run "host_installs_the_party_export" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      for name, script in {
+        "foundry-party.cjs"    = file("templates/foundry-party.cjs")
+        "foundry-party-export" = replace(file("templates/foundry-party-export.py"), "@PARTY_BUCKET@", "foundry-party-793680745829")
+      } :
+      strcontains(local.user_data, "cat >/usr/local/sbin/${name} <<'${name == "foundry-party.cjs" ? "PARTY" : "PARTY_EXPORT"}'\n${script}") &&
+      strcontains(local.user_data, "\nchmod 0755 /usr/local/sbin/${name}\n") &&
+      strcontains(jsondecode(aws_ssm_document.proxy_setup.content).mainSteps[0].inputs.runCommand[0], "install_script /usr/local/sbin/${name} <<'${name == "foundry-party.cjs" ? "FOUNDRY_PARTY" : "FOUNDRY_PARTY_EXPORT"}'\n${script}")
+    ])
+    error_message = "First boot and Proxy must install the same party reader and export, with the party bucket's name filled in."
+  }
+
+  assert {
+    condition     = strcontains(local.party_export_script, "\nBUCKET = 'foundry-party-793680745829'\n") && !strcontains(local.party_export_script, "@")
+    error_message = "The installed export must name the party bucket."
   }
 }
 

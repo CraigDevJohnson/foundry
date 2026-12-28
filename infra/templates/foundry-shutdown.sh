@@ -1,12 +1,22 @@
 #!/bin/bash
 # Shuts Foundry down before the host stops (the foundry-shutdown SSM document
 # in infra/ci.tf, run by `task host:stop`). It takes no parameters. Any failure
-# exits non-zero, and host:stop then leaves the instance running.
+# exits non-zero, and host:stop then leaves the instance running. The party
+# export never fails or changes a stop.
 set -u
 
 proc_root=/proc
+party_export=/usr/local/sbin/foundry-party-export
 if (( EUID != 0 )); then
   proc_root=${PROC_ROOT:-$proc_root}
+  party_export=${PARTY_EXPORT:-$party_export}
+fi
+
+# Only a running Foundry can say which world is open. A host that has not had
+# the proxy action since the export was added has no export script.
+party_world=
+if [ -x "$party_export" ]; then
+  party_world=$("$party_export" world 3>&- 9>&- 2>/dev/null </dev/null) || party_world=
 fi
 
 if ! systemctl stop foundry.service; then
@@ -100,6 +110,12 @@ fi
 if ! sync -f /foundry; then
   echo "sync of /foundry failed; leaving the host running" >&2
   exit 1
+fi
+
+# Descriptor 9 can hold the stop's lock, which nothing may keep after the stop.
+# The braces also hide Bash's own message if the export is killed.
+if [ -n "$party_world" ]; then
+  { "$party_export" export "$party_world" 3>&- 9>&- </dev/null; } >/dev/null 2>&1 || true
 fi
 
 echo "Foundry is stopped"
