@@ -10,7 +10,7 @@ entry names its pull request. Routine Dependabot updates are left out.
   controllers can serve the [party and small portraits](docs/status-api.md#party-reads)
   to their own site while the host is off. A failed export leaves the stop
   unchanged. [Rollout](infra/README.md#party-storage) needs the bootstrap,
-  host role, Deploy and proxy steps ([#115](https://github.com/CraigDevJohnson/foundry/issues/115)).
+  host role, Deploy and proxy steps (refs #115, #117).
 - Claude Code asks when a local AWS MCP call selects `workloads-admin`.
   Routine inspection uses `workloads-readonly` by default (#116).
 - Both [status routes](docs/status-api.md#the-open-world) can now say when
