@@ -484,6 +484,53 @@ func TestObservedIdleSince(t *testing.T) {
 	}
 }
 
+func TestObservedStopBy(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		tags []ec2types.Tag
+		want string
+	}{
+		{"absent", nil, ""},
+		{"empty", []ec2types.Tag{{Key: aws.String("foundry:stop-by"), Value: aws.String("")}}, ""},
+		{"no value", []ec2types.Tag{{Key: aws.String("foundry:stop-by")}}, ""},
+		{"idle", []ec2types.Tag{{Key: aws.String("foundry:stop-by"), Value: aws.String("idle")}}, "idle"},
+		{"lobby", []ec2types.Tag{{Key: aws.String("foundry:stop-by"), Value: aws.String("lobby")}}, "lobby"},
+		{"unknown", []ec2types.Tag{{Key: aws.String("foundry:stop-by"), Value: aws.String("somebody")}}, "somebody"},
+		{"another key", []ec2types.Tag{{Key: aws.String("foundry:Stop-By"), Value: aws.String("idle")}}, ""},
+	} {
+		for _, state := range []string{"running", "stopped"} {
+			t.Run(test.name+", "+state, func(t *testing.T) {
+				s := testService(t)
+				reads := 0
+				s.EC2 = ec2Func(func(context.Context, *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+					reads++
+					out := hostOutput(state)
+					out.Reservations[0].Instances[0].Tags = test.tags
+					return out, nil
+				})
+				report := s.Observe(t.Context())
+				if report.Host.StopBy != test.want || report.Host.StopCommand != "" || report.Host.StopRequested != "" || reads != 1 {
+					t.Errorf("after %d reads: %+v, want the origin %q alone", reads, report.Host, test.want)
+				}
+				if want := map[string]string{"running": "none", "stopped": "not_checked"}[state]; report.Stop.State != want {
+					t.Errorf("stop %+v, want %s", report.Stop, want)
+				}
+			})
+		}
+	}
+
+	s := testService(t)
+	s.EC2 = ec2Func(func(context.Context, *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+		out := withStop(hostOutput("stopped"), testCommand, "2026-10-13T18:01:00Z")
+		host := &out.Reservations[0].Instances[0]
+		host.Tags = append(host.Tags, ec2types.Tag{Key: aws.String("foundry:stop-by"), Value: aws.String("lobby")})
+		return out, nil
+	})
+	if host := s.Observe(t.Context()).Host; host.StopCommand != testCommand || host.StopRequested != "2026-10-13T18:01:00Z" || host.StopBy != "lobby" {
+		t.Errorf("the three stop tags read as %+v", host)
+	}
+}
+
 func TestUncertainHostRecords(t *testing.T) {
 	duplicate := hostOutput("running")
 	duplicate.Reservations = append(duplicate.Reservations, duplicate.Reservations[0])

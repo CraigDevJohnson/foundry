@@ -86,6 +86,7 @@ AWS_REFUSED = ('StopInstances', 'RebootInstances', 'TerminateInstances', 'RunIns
 AWS_SERVICES = ('ec2', 'ssm', 's3')
 CHECK_NAMES = ('host', 'agent', 'foundry', 'stop')
 IDLE_SINCE_TAG = 'foundry:idle-since'
+STOP_BY_TAG = 'foundry:stop-by'
 # What the foundry-idle-stop rule sends the function (infra/controller.tf).
 IDLE_CHECK_EVENT = {'foundry': 'idle-check'}
 # What a command run through cli keeps of the caller's environment. Nothing
@@ -1318,8 +1319,10 @@ def command_expect(arguments):
         for operation, count in sorted(arguments.calls.items()):
             saw = calls_of(calls, operation)
             result('%s calls since the last world reset: %d' % (operation, count), saw == count, saw)
+    stop_by = {None: 'none', '': 'empty', 'idle': 'idle', 'lobby': 'lobby'}
     held = {'host': world['host'], 'agent': world['agent'], 'join-page': world['join_page'],
             'stop-command': world['stop_command']['status'] if world['stop_command'] else 'none',
+            'stop-by': stop_by.get(world['tags'].get(STOP_BY_TAG), 'unknown'),
             'idle-since': 'set' if world['tags'].get(IDLE_SINCE_TAG) else 'none',
             'party': '+'.join('%s/%s' % item for item in sorted(world['party']['exports'].items())) or 'none',
             'small-copies': str(world['party']['small_copies'])}
@@ -1628,8 +1631,8 @@ def parser():
                               help='the instance Systems Manager says it ran on (default the stand-in host)')
     tag = actions.add_parser('tag', parents=[labelled],
                              help='set a stop, idle, connected-user or open-world tag on the stand-in host')
-    tag.add_argument('key', choices=['foundry:stop-command', 'foundry:stop-requested', IDLE_SINCE_TAG,
-                                     'foundry:users', 'foundry:world'])
+    tag.add_argument('key', choices=['foundry:stop-command', 'foundry:stop-requested', STOP_BY_TAG,
+                                     IDLE_SINCE_TAG, 'foundry:users', 'foundry:world'])
     tag.add_argument('value', type=some)
     idle = actions.add_parser('idle-since', parents=[labelled],
                               help='move the idle timer to this long ago, to stand in for time passing')
@@ -1736,8 +1739,8 @@ def parser():
                              'none: no AWS call at all. The reads doctor and expect make themselves do not count')
     expect.add_argument('--world', type=pairs, action=Once, metavar='host=pending,stop-command=InProgress',
                         help='what the stand-in holds: host, agent, join-page, stop-command (a status or none), '
-                             'idle-since (set or none), party (WORLD/EXPORT, joined by +, or none), '
-                             'small-copies (how many)')
+                             'stop-by (idle, lobby, empty, none or unknown), idle-since (set or none), '
+                             'party (WORLD/EXPORT, joined by +, or none), small-copies (how many)')
     expect.add_argument('--tagged', type=parts, action=Once, metavar='foundry:stop-command,foundry:stop-requested',
                         help='tags the stand-in host must carry')
     expect.add_argument('--log', action='append', type=log_condition, metavar='stop:outcome=sent,caller=local',

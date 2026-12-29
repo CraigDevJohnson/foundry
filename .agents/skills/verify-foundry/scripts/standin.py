@@ -50,9 +50,10 @@ SITE_ROLE = 'arn:aws:iam::' + ACCOUNT + ':role/site-dev-server'
 STOP_DOCUMENT = 'foundry-stop'
 STOP_COMMAND_TAG = 'foundry:stop-command'
 STOP_REQUESTED_TAG = 'foundry:stop-requested'
+STOP_BY_TAG = 'foundry:stop-by'
 IDLE_SINCE_TAG = 'foundry:idle-since'
 # The tags the controller's role may write (infra/controller.tf).
-CONTROLLER_TAGS = {STOP_COMMAND_TAG, STOP_REQUESTED_TAG, IDLE_SINCE_TAG}
+CONTROLLER_TAGS = {STOP_COMMAND_TAG, STOP_REQUESTED_TAG, STOP_BY_TAG, IDLE_SINCE_TAG}
 # The tags the host's sampler writes (infra/host.tf).
 SAMPLER_TAGS = {'foundry:users', 'foundry:world'}
 HOST_STATES = {'pending': 0, 'running': 16, 'shutting-down': 32, 'terminated': 48,
@@ -360,7 +361,7 @@ class AWSHandler(QuietHandler):
                 params = {}
             status, answer = self.answer('ssm', target.split('.', 1)[1], params)
             return self.reply(status, answer, 'application/x-amz-json-1.1')
-        form = {key: values[0] for key, values in urllib.parse.parse_qs(body.decode()).items()}
+        form = {key: values[0] for key, values in urllib.parse.parse_qs(body.decode(), keep_blank_values=True).items()}
         action = form.pop('Action', '')
         form.pop('Version', None)
         status, answer = self.answer('ec2', action, form)

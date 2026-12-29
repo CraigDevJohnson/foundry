@@ -28,12 +28,25 @@ const ProviderTimeout = 3 * time.Second
 const StopDocument = "foundry-stop"
 
 // The controller records the latest stop on the host itself, under these
-// tags (internal/control): the command's ID, and when it was sent in RFC 3339.
-// The status follows that one command with GetCommandInvocation, so it never
-// lists the account's commands.
+// tags (internal/control): the command's ID, when it was sent in RFC 3339, and
+// what sent it. The status follows that one command with
+// GetCommandInvocation, so it never lists the account's commands.
 const (
 	StopCommandTag   = "foundry:stop-command"
 	StopRequestedTag = "foundry:stop-requested"
+	StopByTag        = "foundry:stop-by"
+)
+
+// StopOrigin is what sent a stop, as StopByTag records it. It never names a
+// caller or a Member.
+type StopOrigin string
+
+const (
+	StopByIdle  StopOrigin = "idle"
+	StopByLobby StopOrigin = "lobby"
+	// StopByOther is any other caller. The tag is written empty, so an older
+	// origin never pairs with a newer stop.
+	StopByOther StopOrigin = ""
 )
 
 // IdleSinceTag holds when the idle check (internal/api) first saw nobody using
@@ -78,7 +91,8 @@ type Observation struct {
 
 // HostObservation is EC2's view of the instance. LaunchTime is when EC2 last
 // started it, which EC2 resets on every start; it is zero when EC2 gave none.
-// StopCommand and StopRequested are the host's stop tags, empty when absent.
+// StopCommand, StopRequested and StopBy are the host's stop tags as EC2 gave
+// them, empty when absent.
 // Users is the latest fresh count from this launch, nil when unknown.
 // World is the open world's ID from an equally fresh sample, empty when there
 // is none or it is unknown.
@@ -91,6 +105,7 @@ type HostObservation struct {
 	LaunchTime    time.Time
 	StopCommand   string
 	StopRequested string
+	StopBy        string
 	Users         *uint64
 	World         string
 	NoWorld       bool
@@ -276,7 +291,7 @@ func (s *Service) host(ctx context.Context) (HostObservation, samplerTags) {
 		return hostObservation("unknown", "unexpected_record"), samplerTags{}
 	}
 	count := 0
-	var state, stopCommand, stopRequested, idleTag string
+	var state, stopCommand, stopRequested, stopBy, idleTag string
 	var sample samplerTags
 	var usersTagCount, worldTagCount int
 	var launched time.Time
@@ -294,6 +309,8 @@ func (s *Service) host(ctx context.Context) (HostObservation, samplerTags) {
 					stopCommand = aws.ToString(tag.Value)
 				case StopRequestedTag:
 					stopRequested = aws.ToString(tag.Value)
+				case StopByTag:
+					stopBy = aws.ToString(tag.Value)
 				case IdleSinceTag:
 					idleTag = aws.ToString(tag.Value)
 				case "foundry:users":
@@ -316,7 +333,7 @@ func (s *Service) host(ctx context.Context) (HostObservation, samplerTags) {
 	case "pending", "running", "shutting-down", "terminated", "stopping", "stopped":
 		result := hostObservation(state, "observed")
 		result.LaunchTime = launched
-		result.StopCommand, result.StopRequested = stopCommand, stopRequested
+		result.StopCommand, result.StopRequested, result.StopBy = stopCommand, stopRequested, stopBy
 		result.IdleSince = idleSince(idleTag, launched)
 		if state != "running" || usersTagCount != 1 {
 			sample.users = ""

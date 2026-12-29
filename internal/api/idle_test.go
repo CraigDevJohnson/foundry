@@ -356,6 +356,10 @@ func TestIdleHostStopsOnceAfterAnHour(t *testing.T) {
 			if len(lines) != 1 || lines[0]["caller"] != "idle-stop" || lines[0]["outcome"] != "sent" || lines[0]["command_id"] != f.stopID() {
 				t.Errorf("change log %v", lines)
 			}
+			sent := f.clock.Format(time.RFC3339)
+			if f.tags["foundry:stop-command"] != f.stopID() || f.tags["foundry:stop-requested"] != sent || f.tags["foundry:stop-by"] != "idle" {
+				t.Errorf("the stop was recorded as %q", f.tags)
+			}
 
 			// The shutdown runs, powers the host off, and EC2 stops it.
 			f.users, f.page = nil, foundryDown
@@ -367,6 +371,10 @@ func TestIdleHostStopsOnceAfterAnHour(t *testing.T) {
 			f.wantStops(1)
 			if f.failedChecks() != 0 {
 				t.Errorf("failed checks: %s", &f.logs)
+			}
+			want := `{"started_at":"2026-12-24T02:00:00Z","stop_requested_at":"` + sent + `","stopped_by":"idle"}`
+			if got := string(f.ask("/admin/server")["last_run"]); got != want {
+				t.Errorf("last_run %s, want %s", got, want)
 			}
 		})
 	}

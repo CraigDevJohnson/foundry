@@ -70,7 +70,7 @@ type Observer interface {
 // control.Service does.
 type Changer interface {
 	Start(context.Context) (string, error)
-	Stop(ctx context.Context, comment string) (string, error)
+	Stop(ctx context.Context, comment string, by status.StopOrigin) (string, error)
 	RecordIdleSince(context.Context, time.Time) error
 }
 
@@ -160,9 +160,16 @@ type serverStatus struct {
 	StartedAt string `json:"started_at,omitempty"`
 	// IdleStopAt tells a reader that nobody is connected, so only the admin
 	// route sets it.
-	IdleStopAt string `json:"idle_stop_at,omitempty"`
-	CheckedAt  string `json:"checked_at"`
-	Checks     checks `json:"checks"`
+	IdleStopAt string   `json:"idle_stop_at,omitempty"`
+	LastRun    *lastRun `json:"last_run,omitempty"`
+	CheckedAt  string   `json:"checked_at"`
+	Checks     checks   `json:"checks"`
+}
+
+type lastRun struct {
+	StartedAt       string            `json:"started_at"`
+	StopRequestedAt string            `json:"stop_requested_at,omitempty"`
+	StoppedBy       status.StopOrigin `json:"stopped_by,omitempty"`
 }
 
 // Only a status read of a ready host sets World or NoWorld. Only the admin
@@ -224,8 +231,26 @@ func (h *Handler) readStatus(w http.ResponseWriter, r *http.Request, admin bool)
 		if at, ok := idleStopAt(report); ok {
 			answer.IdleStopAt = at.Format(time.RFC3339)
 		}
+		answer.LastRun = lastRunOf(report.Host)
 	}
 	writeJSON(w, http.StatusOK, answer)
+}
+
+func lastRunOf(host status.HostObservation) *lastRun {
+	if host.State != "stopped" || host.LaunchTime.IsZero() {
+		return nil
+	}
+	run := &lastRun{StartedAt: host.LaunchTime.UTC().Format(time.RFC3339)}
+	requested, err := time.Parse(time.RFC3339, host.StopRequested)
+	if err != nil || requested.Before(host.LaunchTime) {
+		return run
+	}
+	run.StopRequestedAt = requested.UTC().Format(time.RFC3339)
+	switch by := status.StopOrigin(host.StopBy); by {
+	case status.StopByIdle, status.StopByLobby:
+		run.StoppedBy = by
+	}
+	return run
 }
 
 func noServer(report status.Report) bool {
@@ -410,7 +435,11 @@ func (h *Handler) stop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "starting"})
 		return
 	}
-	command, err := h.Change.Stop(ctx, "Stop requested through The Lobby")
+	by := status.StopByOther
+	if h.signedBySite(r) {
+		by = status.StopByLobby
+	}
+	command, err := h.Change.Stop(ctx, "Stop requested through The Lobby", by)
 	if errors.Is(err, control.ErrAgentOffline) {
 		h.logChange(ctx, slog.LevelInfo, "stop", "refused_agent_offline", who, report)
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "agent_offline"})

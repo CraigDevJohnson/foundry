@@ -145,7 +145,7 @@ func (h *Handler) CheckIdle(ctx context.Context) {
 		if err = h.Change.RecordIdleSince(ctx, report.ObservedAt); err != nil {
 			break
 		}
-		command, stopErr := h.Change.Stop(ctx, "Stop sent by the idle check: nobody connected")
+		command, stopErr := h.Change.Stop(ctx, "Stop sent by the idle check: nobody connected", status.StopByIdle)
 		// Nobody reads a refusal here, so an offline agent is a failure too.
 		h.logStop(ctx, asker{caller: "idle-stop"}, report, command, stopErr)
 	}

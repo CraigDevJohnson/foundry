@@ -120,7 +120,7 @@ func startedElsewhere(state string) bool {
 // second stop. The record gets RecordTimeout of its own, even when ctx has run
 // out or been cancelled. When only the record fails, the ID comes back with
 // ErrStopNotRecorded: the stop is under way regardless.
-func (s *Service) Stop(ctx context.Context, comment string) (string, error) {
+func (s *Service) Stop(ctx context.Context, comment string, by status.StopOrigin) (string, error) {
 	sendCtx, cancel := context.WithTimeout(ctx, status.ProviderTimeout)
 	defer cancel()
 	output, err := s.SSM.SendCommand(sendCtx, &ssm.SendCommandInput{
@@ -143,6 +143,7 @@ func (s *Service) Stop(ctx context.Context, comment string) (string, error) {
 	err = s.tagHost(context.WithoutCancel(ctx),
 		ec2types.Tag{Key: aws.String(status.StopCommandTag), Value: aws.String(command)},
 		ec2types.Tag{Key: aws.String(status.StopRequestedTag), Value: aws.String(s.now().UTC().Format(time.RFC3339))},
+		ec2types.Tag{Key: aws.String(status.StopByTag), Value: aws.String(string(by))},
 	)
 	if err != nil {
 		return command, fmt.Errorf("%w: %w", ErrStopNotRecorded, err)

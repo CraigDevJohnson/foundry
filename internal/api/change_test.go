@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/CraigDevJohnson/foundry/internal/control"
 	"github.com/CraigDevJohnson/foundry/internal/lambdaurl"
@@ -35,7 +38,6 @@ type changer struct {
 	startState    string
 	startErr      error
 	stopErr       error
-	comment       string
 	deadlines     []time.Duration
 }
 
@@ -55,11 +57,10 @@ func (c *changer) Start(ctx context.Context) (string, error) {
 	return c.startState, c.startErr
 }
 
-func (c *changer) Stop(ctx context.Context, comment string) (string, error) {
+func (c *changer) Stop(ctx context.Context, _ string, _ status.StopOrigin) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.stops++
-	c.comment = comment
 	c.record(ctx)
 	if c.stopErr != nil && !errors.Is(c.stopErr, control.ErrStopNotRecorded) {
 		return "", c.stopErr
@@ -600,6 +601,129 @@ func TestWhoAskedIsLogged(t *testing.T) {
 	if strings.Contains(logs.String(), "member@example.com") || strings.Contains(logs.String(), siteSession) {
 		t.Errorf("a read logged who asked: %s", logs)
 	}
+}
+
+func changeRequest(path, caller, member string) events.LambdaFunctionURLRequest {
+	event := statusRequest(path, caller)
+	event.RequestContext.HTTP.Method, event.Body = http.MethodPost, confirmation
+	if member != "" {
+		event.Headers["x-lobby-member"] = member
+	}
+	return event
+}
+
+func TestAStopRecordsWhatSentIt(t *testing.T) {
+	const operator = "arn:aws:sts::123456789012:assumed-role/Operator/test-session"
+	for _, test := range []struct {
+		name, site, caller, member string
+		want                       string
+	}{
+		{"the site", siteSession, siteSession + "1760400000000", "member@example.com", "lobby"},
+		{"the site without a Member", siteSession, siteSession + "1760400000000", "", "lobby"},
+		{"the site with a strange header", siteSession, siteSession + "1760400000000", "two@at@example.com", "lobby"},
+		{"an operator", siteSession, operator, "member@example.com", ""},
+		{"another environment's site", siteSession, "arn:aws:sts::123456789012:assumed-role/site-prod-server/1760400000000", "member@example.com", ""},
+		{"a look-alike role", siteSession, "arn:aws:sts::123456789012:assumed-role/site-dev-server-copy/1760400000000", "member@example.com", ""},
+		{"no role session name", siteSession, siteSession, "member@example.com", ""},
+		{"a malformed role session name", siteSession, siteSession + "wrong/path", "member@example.com", ""},
+		{"unsigned", siteSession, "", "member@example.com", ""},
+		{"no configured site", "", siteSession + "1760400000000", "member@example.com", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newAWSHost(t)
+			f.handler.SiteSession = test.site
+			f.tags["foundry:stop-command"], f.tags["foundry:stop-requested"], f.tags["foundry:stop-by"] = "0b1c2d3e-0000-4000-8000-000000000099", "2026-12-23T04:00:00Z", "idle"
+			if test.want == "" {
+				f.tags["foundry:stop-by"] = "lobby"
+			}
+			response, err := lambdaurl.Wrap(f.handler.Router())(t.Context(), changeRequest("/server/stop", test.caller, test.member))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkLambdaResponse(t, response, http.StatusAccepted, `"state":"stopping"`)
+			want := map[string]string{"foundry:stop-command": f.stopID(), "foundry:stop-requested": "2026-12-24T02:20:00Z", "foundry:stop-by": test.want}
+			if !maps.Equal(f.tags, want) {
+				t.Errorf("the host's tags are %q, want %q", f.tags, want)
+			}
+
+			f.state, f.handler.SiteSession = "stopped", siteSession
+			lastRun := `{"started_at":"2026-12-24T02:00:00Z","stop_requested_at":"2026-12-24T02:20:00Z"}`
+			if test.want != "" {
+				lastRun = strings.TrimSuffix(lastRun, "}") + `,"stopped_by":"` + test.want + `"}`
+			}
+			if got := string(f.ask("/admin/server")["last_run"]); got != lastRun {
+				t.Errorf("last_run %s, want %s", got, lastRun)
+			}
+		})
+	}
+}
+
+func TestAStopNotRecordedKeepsTheEarlierRecord(t *testing.T) {
+	for _, test := range []struct{ name, requested, lastRun string }{
+		{"from an earlier run", "2026-12-23T04:00:00Z", `{"started_at":"2026-12-24T02:00:00Z"}`},
+		{"from this run", "2026-12-24T02:05:00Z", `{"started_at":"2026-12-24T02:00:00Z","stop_requested_at":"2026-12-24T02:05:00Z","stopped_by":"idle"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newAWSHost(t)
+			f.stop = ssmtypes.CommandInvocationStatusFailed
+			f.tags["foundry:stop-command"], f.tags["foundry:stop-requested"], f.tags["foundry:stop-by"] = f.stopID(), test.requested, "idle"
+			before := maps.Clone(f.tags)
+			f.tagErr = &smithy.GenericAPIError{Code: "UnauthorizedOperation"}
+			response, err := lambdaurl.Wrap(f.handler.Router())(t.Context(), changeRequest("/server/stop", siteSession+"site", "member@example.com"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkLambdaResponse(t, response, http.StatusAccepted, `"state":"stopping"`)
+			f.wantStops(1)
+			if lines := f.lines("stop"); len(lines) != 1 || lines[0]["outcome"] != "sent_not_recorded" || lines[0]["ChangeFailed"] != float64(1) {
+				t.Errorf("change log %v", lines)
+			}
+			if !maps.Equal(f.tags, before) {
+				t.Errorf("the host's tags are %q, want %q", f.tags, before)
+			}
+			f.state = "stopped"
+			if got := string(f.ask("/admin/server")["last_run"]); got != test.lastRun {
+				t.Errorf("last_run %s, want %s", got, test.lastRun)
+			}
+		})
+	}
+}
+
+func TestChangesNeverAnswerLastRun(t *testing.T) {
+	stopped := report("stopped", "not_checked", "not_checked", hourAgo)
+	stopped.Host.StopRequested, stopped.Host.StopBy = recently.Format(time.RFC3339), "lobby"
+	running := readyHost
+	running.Host.StopRequested, running.Host.StopBy = stopped.Host.StopRequested, "lobby"
+	for _, test := range []struct {
+		name, path string
+		report     status.Report
+		change     *changer
+		code       int
+	}{
+		{"start", "/server/start", stopped, &changer{}, http.StatusAccepted},
+		{"started elsewhere", "/server/start", stopped, &changer{startErr: control.ErrStartedElsewhere}, http.StatusOK},
+		{"nothing to start", "/server/start", running, &changer{}, http.StatusOK},
+		{"stop", "/server/stop", running, &changer{}, http.StatusAccepted},
+		{"nothing to stop", "/server/stop", stopped, &changer{}, http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h, _ := changeServer(fixed(test.report), test.change)
+			response, err := lambdaurl.Wrap(h)(t.Context(), changeRequest(test.path, siteSession+"site", "member@example.com"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkLambdaResponse(t, response, test.code, `"state":`)
+			if strings.Contains(response.Body, "last_run") {
+				t.Errorf("answered %s", response.Body)
+			}
+		})
+	}
+	h, _ := changeServer(fixed(stopped), &changer{})
+	response, err := lambdaurl.Wrap(h)(t.Context(), statusRequest("/admin/server", siteSession+"site"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLambdaResponse(t, response, http.StatusOK, `"last_run":{"started_at":"2026-10-13T17:03:12Z","stop_requested_at":"2026-10-13T18:01:12Z","stopped_by":"lobby"}`)
 }
 
 func TestSiteSession(t *testing.T) {
