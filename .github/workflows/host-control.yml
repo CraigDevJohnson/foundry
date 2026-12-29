@@ -63,7 +63,8 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ vars.AWS_HOST_CONTROL_ROLE_ARN }}
+          role-to-assume: arn:aws:iam::793680745829:role/foundry-host-control-ci
+          allowed-account-ids: '793680745829'
           role-session-name: foundry-host-${{ inputs.action }}-${{ github.run_id }}
           aws-region: us-west-2
       - name: Run host task

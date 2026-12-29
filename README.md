@@ -142,8 +142,11 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
 
 ## Development
 
-Use a branch and pull request for changes to `main`. The security workflow scans
-Git history and current files for secrets and checks GitHub Actions workflows.
+Use a branch and pull request for changes to `main`. Before pushing, run
+`task ci`. Its first step, `task secrets`, scans working files, staged changes
+and local history with Gitleaks. The Security workflow scans full history and
+current files for secrets and checks GitHub Actions workflows.
+
 Dependabot checks GitHub Actions, Go modules and the OpenTofu AWS provider (in
 `infra` and `infra/bootstrap`) weekly. A provider bump changes nothing in AWS
 until the next Deploy run, or Craig's next by-hand apply of `infra/bootstrap`.
@@ -173,13 +176,14 @@ Manager [takes scheduled snapshots](infra/README.md). End session takes
 no backup of its own ([#7](https://github.com/CraigDevJohnson/foundry/issues/7)).
 
 Use Go 1.27.5 or newer and [Task](https://taskfile.dev) 3.x, and run `task ci`
-for formatting, vet, race-enabled tests, a Linux ARM64 Lambda build, and
-vulnerability checks. `task build` produces `dist/bootstrap.zip`, the same
+for Gitleaks, formatting, vet, race-enabled tests, a Linux ARM64 Lambda build,
+and vulnerability checks. `task build` produces `dist/bootstrap.zip`, the same
 zip for the same source. See the [status reference](docs/status-api.md) for
 its configuration and for running it locally.
 
-The OpenTofu root in `infra/` uses OpenTofu 1.12.x. CI runs `tofu fmt -check`
-and `tofu validate` on it without AWS credentials. Read
+CI checks both OpenTofu 1.12.x roots, `infra/` and `infra/bootstrap/`, without
+AWS credentials. It runs formatting, validation, offline tests and
+[TFLint and Trivy](CONTRIBUTING.md#opentofu-scans). Read
 [infra/README.md](infra/README.md) before running a plan.
 
 ## Contributing

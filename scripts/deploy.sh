@@ -112,6 +112,8 @@ fi
 # stopping it and starting it again around the change: its type, user data,
 # CPU options or capacity reservation. The host is found by type, in any
 # module and under whatever address the plan moves it to.
+# These variables belong to jq.
+# shellcheck disable=SC2016
 host_state_filter='
 def changed($names): .change as $change | any($names[]; $change.before[.] != $change.after[.]);
 def modules: ., (.child_modules[]? | modules);
