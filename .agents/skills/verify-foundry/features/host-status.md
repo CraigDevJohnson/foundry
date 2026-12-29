@@ -9,6 +9,7 @@ Host status lets a caller read what the host is doing: `GET /server` answers one
 - `status-users` checks the optional `checks.users` field only on a ready host through the site’s signed `GET /admin/server`.
 - `status-world` names the open world's ID in `checks.world` on a ready host, to players and admins, only from a fresh sample in the right form, and never logs it.
 - `status-world-none` reports `checks.no_world` only when a fresh sample confirms setup and no fresh count contradicts it.
+- `status-last-run` gives `last_run` for a stopped host in the site's signed `GET /admin/server` only. It includes the start and any recorded stop request for that run.
 - `status-ready` reports a `running` host with no stop under way whose join page answered 200.
 - `status-unresponsive` reports a host `running` for 10 minutes or more, or with no start time, whose join page does not answer 200.
 - `status-stopping` reports a host EC2 calls `stopping` or `shutting-down`.
@@ -24,6 +25,7 @@ Host status lets a caller read what the host is doing: `GET /server` answers one
 ## How to get to it (user POV)
 
 - Open The Lobby's `/foundry` page. The site sends a signed `GET /server` to the controller's Function URL. Drive this entry point with `control-foundry invoke`.
+- For an admin, the site sends a signed `GET /admin/server`. Use `control-foundry invoke GET /admin/server --caller site`.
 - An operator starts the controller with `task run` and reads `/server` with curl, on port 8083 of this computer. That port reads the real host, with real credentials: never send it a request to verify. Drive this entry point with `control-foundry request`, which asks the run's own local port.
 
 ## Driving it with control-foundry
@@ -80,6 +82,75 @@ control-foundry invoke GET /server --caller site --label status-world-none --exp
 - **Unknown.** EC2 refuses the read. Run `control-foundry world reset`, `control-foundry world fault DescribeInstances UnauthorizedOperation --http 403` and `control-foundry request GET /server --label status-unknown --expect-status 200 --expect-state unknown --expect-checks host=unknown --expect-log status:host_reason=access_denied,level=WARN`. It exits 0.
 - **Unknown: no answer.** EC2 does not answer in time. Run `control-foundry world fault DescribeInstances hang` and `control-foundry request GET /server --label status-unknown --expect-seconds 2.5-5.8 --expect-state unknown --expect-log status:host_reason=timeout`. It exits 0 after about 3 seconds. Clear the fault with `control-foundry world fault DescribeInstances ok`.
 - **No server.** The instance is gone. Run `control-foundry world host absent` and `control-foundry request GET /server --label status-no-server --expect-status 404 --expect-code no_server`. Run `control-foundry world host terminated` and `control-foundry invoke GET /server --label status-no-server --expect-status 404 --expect-code no_server`. Both exit 0: the same answer for an instance EC2 does not find and for a terminated one, on both entry points.
+- **Last run without a recorded stop.** Only the admin read returns the start time. It makes one `DescribeInstances` call. All commands below exit 0.
+
+```sh
+control-foundry world reset
+STARTED="$(control-foundry world show | sed -n 's/^host: .*last started //p')"
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state stopped --expect-body "\"last_run\":{\"started_at\":\"$STARTED\"}" --expect-calls DescribeInstances=1,ec2=1,ssm=0,s3=0 --expect-log status:state=stopped
+control-foundry invoke GET /server --caller site --label status-last-run --expect-state stopped --expect-absent last_run
+control-foundry request GET /server --label status-last-run --expect-state stopped --expect-absent last_run
+```
+
+- **Idle stop.** The idle check requested a stop 30 minutes ago. Only the admin read reports the request time and `idle`. Neither read logs the times.
+
+```sh
+REQUESTED="$(python3 -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=30)).strftime('%Y-%m-%dT%H:%M:%SZ'))")"
+control-foundry world tag foundry:stop-requested "$REQUESTED"
+control-foundry world tag foundry:stop-by idle
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state stopped --expect-body "\"last_run\":{\"started_at\":\"$STARTED\",\"stop_requested_at\":\"$REQUESTED\",\"stopped_by\":\"idle\"}"
+control-foundry invoke GET /server --caller site --label status-last-run --expect-state stopped --expect-absent last_run
+control-foundry request GET /server --label status-last-run --expect-state stopped --expect-absent last_run
+control-foundry expect --label status-last-run --via lambda --state stopped --log status:state=stopped --never-logged last_run --never-logged "$REQUESTED" --never-logged "$STARTED"
+```
+
+- **Unknown sender.** Admins still see the request time. Neither route returns the unrecognized tag value.
+
+```sh
+control-foundry world tag foundry:stop-by somebody
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state stopped --expect-body "\"last_run\":{\"started_at\":\"$STARTED\",\"stop_requested_at\":\"$REQUESTED\"}" --expect-absent somebody
+control-foundry invoke GET /server --caller site --label status-last-run --expect-state stopped --expect-absent last_run
+control-foundry request GET /server --label status-last-run --expect-state stopped --expect-absent last_run
+```
+
+- **Earlier stop.** The stop predates this run. Admins see only the start.
+
+```sh
+control-foundry world tag foundry:stop-by idle
+REQUESTED="$(python3 -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=240)).strftime('%Y-%m-%dT%H:%M:%SZ'))")"
+control-foundry world tag foundry:stop-requested "$REQUESTED"
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state stopped --expect-body "\"last_run\":{\"started_at\":\"$STARTED\"}"
+control-foundry invoke GET /server --caller site --label status-last-run --expect-state stopped --expect-absent last_run
+control-foundry request GET /server --label status-last-run --expect-state stopped --expect-absent last_run
+```
+
+- **Malformed stop time.** The admin read returns only the start. Both routes omit the malformed value.
+
+```sh
+control-foundry world tag foundry:stop-requested not-a-time
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state stopped --expect-body "\"last_run\":{\"started_at\":\"$STARTED\"}" --expect-absent not-a-time
+control-foundry invoke GET /server --caller site --label status-last-run --expect-state stopped --expect-absent last_run
+control-foundry request GET /server --label status-last-run --expect-state stopped --expect-absent last_run
+```
+
+- **No last run.** EC2 gives no start time, the host is not off, or EC2 can't be read. Every command exits 0.
+
+```sh
+control-foundry world host stopped --no-launch-time
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state stopped --expect-absent last_run
+control-foundry invoke GET /server --caller site --label status-last-run --expect-state stopped --expect-absent last_run
+control-foundry world reset
+control-foundry world host pending
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state starting --expect-absent last_run
+control-foundry world host running
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state ready --expect-absent last_run
+control-foundry world host stopping
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state stopping --expect-absent last_run
+control-foundry world host stopped
+control-foundry world fault DescribeInstances UnauthorizedOperation --http 403
+control-foundry invoke GET /admin/server --caller site --label status-last-run --expect-state unknown --expect-absent last_run
+```
+
 - **Other routes.** Ask what is not the status. Run `control-foundry world reset`, then `control-foundry request GET /healthz --label status-routes --expect-status 204 --expect-header 'Cache-Control: no-store' --expect-calls none`, `control-foundry request GET /nowhere --label status-routes --expect-status 404 --expect-code not_found --expect-header 'Cache-Control: no-store' --expect-calls none`, `control-foundry request DELETE /server --label status-routes --expect-status 405 --expect-code method_not_allowed --expect-header 'Allow: GET, HEAD' --expect-header 'Cache-Control: no-store' --expect-calls none`, `control-foundry request GET //server --label status-routes --expect-status 404 --expect-code not_found --expect-calls none` and `control-foundry invoke GET /healthz --label status-routes --expect-status 204 --expect-header 'Cache-Control: no-store' --expect-calls none`. Each exits 0.
 - **Private.** Send a query, a body and a Member with a read. Run `control-foundry request GET '/server?instance=i-fffffffffffffffff' --json '{"instance_id":"i-fffffffffffffffff"}' --header 'X-Lobby-Member: member@example.com' --label status-private --expect-status 200 --expect-state stopped --expect-calls DescribeInstances=1 --expect-log status:state=stopped` and `control-foundry expect --label status-private --never-logged member@example.com --never-logged i-fffffffffffffffff`. Both exit 0: the answer is a plain read of the stand-in host, the one `DescribeInstances` call names `i-0123456789abcdef0`, and nothing that was sent is in the logs. The second check is also true before the read; the first one is what shows the read was made and logged.
 
@@ -88,6 +159,7 @@ control-foundry invoke GET /server --caller site --label status-world-none --exp
 - The 10 minutes count from EC2's start time. Set it with `--launched-ago`; a wait proves nothing here.
 - `world host running` on a host that was not running sets the start time to now. A host already running keeps its start time until `--launched-ago` or `--no-launch-time` changes it.
 - A world ID lives for 30 seconds, as a count does. Set `foundry:world` right before the reads that need it.
+- `world reset` puts the last start two hours in the past. `last_run` includes a stop request at or after that start.
 - A stop recorded by an earlier recipe turns a running host `stopping` or `unknown`. Run `control-foundry world reset` first. The status with a stop under way is in [End session](./end-session.md).
 - `slow` and `hang` make one request take about 3 seconds, the controller's own limit. The step is slow, not stuck. `--expect-seconds` allows for a busy computer up to just under the 6 seconds that a whole observation may take: a limit of 6 seconds or more fails it.
 - `join_url` in an answer is the stand-in's `https://127.0.0.1:<port>/join`, not the address players use.

@@ -6,6 +6,10 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- [Admin status](docs/status-api.md#get-adminserver) reports when a stopped
+  host last ran and, when known, whether The Lobby or the idle check requested
+  the stop. Only admins receive `last_run`. Craig applies
+  [bootstrap before Deploy](docs/operations.md#the-last-run) (refs #112).
 - After a clean shutdown the host exports the open world's party. Both
   controllers can serve the [party and small portraits](docs/status-api.md#party-reads)
   to their own site while the host is off. A failed export leaves the stop
