@@ -54,13 +54,16 @@ report and compares each file, rule and resource with the
 its finding. Explain any addition in review. A matching rule on a different
 resource still fails the check.
 
-The initial report covers these choices in `infra/`. The bootstrap root
-has no recorded findings.
+The recorded baseline covers these choices across `infra/` and
+`infra/bootstrap/`:
 
 - AWS-0017, AWS-0027 and AWS-0132 flag the lack of customer-managed keys
-  for controller logs, the encrypted data volume and the SSE-S3 state bucket.
+  for controller logs, the encrypted data volume, the SSE-S3 state bucket
+  and the SSE-S3 party bucket.
 - AWS-0066 flags both controllers without X-Ray tracing. They use CloudWatch
-  logs and alarms. AWS-0089 flags the state bucket without access logging.
+  logs and alarms. AWS-0089 flags the state and party buckets without access
+  logging. AWS-0090 flags the party bucket without versioning; it intentionally
+  replaces one current export per world ([party storage](infra/README.md#party-storage)).
 - AWS-0104 flags outbound IPv4 access for package updates, Systems Manager,
   S3 and certificate renewal. The host restricts inbound traffic to HTTP and HTTPS.
 

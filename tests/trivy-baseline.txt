@@ -1,3 +1,6 @@
+bootstrap/party.tf AWS-0089 aws_s3_bucket.party
+bootstrap/party.tf AWS-0090 aws_s3_bucket.party
+bootstrap/party.tf AWS-0132 aws_s3_bucket_server_side_encryption_configuration.party
 controller.tf AWS-0017 aws_cloudwatch_log_group.controller["dev"]
 controller.tf AWS-0017 aws_cloudwatch_log_group.controller["prod"]
 controller.tf AWS-0066 aws_lambda_function.controller["dev"]
