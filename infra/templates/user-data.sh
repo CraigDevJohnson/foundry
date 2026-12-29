@@ -102,6 +102,14 @@ cat >/usr/local/sbin/foundry-users <<'USERS'
 ${chomp(user_sampler)}
 USERS
 chmod 0755 /usr/local/sbin/foundry-users
+cat >/usr/local/sbin/foundry-party.cjs <<'PARTY'
+${chomp(party_reader)}
+PARTY
+chmod 0755 /usr/local/sbin/foundry-party.cjs
+cat >/usr/local/sbin/foundry-party-export <<'PARTY_EXPORT'
+${chomp(party_export)}
+PARTY_EXPORT
+chmod 0755 /usr/local/sbin/foundry-party-export
 cat >/usr/local/sbin/foundry-proxy-setup <<'PROXY'
 ${chomp(proxy_setup)}
 PROXY

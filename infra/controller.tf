@@ -110,9 +110,9 @@ resource "aws_cloudwatch_log_group" "controller" {
 }
 
 # Least privilege (G7): the function writes its own log group, reads the
-# host's state, starts the host and sends it the parameterless foundry-stop
-# document. It can't stop the instance through EC2 or run anything else on the
-# host.
+# host's state, starts the host, sends it the parameterless foundry-stop
+# document, reads the party exports and keeps small portraits beside them. It
+# can't stop the instance through EC2 or run anything else on the host.
 data "aws_iam_policy_document" "controller" {
   for_each = local.site_environments
 
@@ -176,6 +176,30 @@ data "aws_iam_policy_document" "controller" {
       values   = ["false"]
     }
   }
+
+  statement {
+    sid       = "ListPartyExports"
+    actions   = ["s3:ListBucket"]
+    resources = [local.party_bucket_arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["exports/*"]
+    }
+  }
+
+  statement {
+    sid       = "ReadPartyExports"
+    actions   = ["s3:GetObject"]
+    resources = ["${local.party_bucket_arn}/exports/*"]
+  }
+
+  statement {
+    sid       = "CacheSmallPortraits"
+    actions   = ["s3:PutObject"]
+    resources = ["${local.party_bucket_arn}/exports/small/*"]
+  }
 }
 
 resource "aws_iam_role_policy" "controller" {
@@ -206,7 +230,7 @@ resource "aws_lambda_function" "controller" {
   for_each = local.site_environments
 
   function_name = local.controller_names[each.key]
-  description   = "Foundry host status, start and stop for The Lobby ${each.key} site"
+  description   = "Foundry status, session controls and parties for The Lobby ${each.key} site"
   role          = local.controller_role_arns[each.key]
 
   # `task build` writes the same zip for the same source, so an unchanged
@@ -217,10 +241,9 @@ resource "aws_lambda_function" "controller" {
   runtime          = "provided.al2023"
   architectures    = ["arm64"]
 
-  memory_size = 256
-  # Every route answers and every idle check ends within 6 seconds, and a sent
-  # stop's record within 2 more; the site gives up at 7, so a longer run would
-  # only cost money. A stop never waits for the host.
+  memory_size = 768
+  # The site waits 7 seconds for host controls and 5 for party reads.
+  # Recording a stop or saving a resized portrait can outlast the caller.
   timeout = 10
 
   environment {
@@ -232,6 +255,7 @@ resource "aws_lambda_function" "controller" {
       # Requests this role signed name the Member who asked for a start or
       # stop, which the function logs.
       FOUNDRY_SITE_ROLE_ARN = local.controller_site_role_arns[each.key]
+      FOUNDRY_PARTY_BUCKET  = local.party_bucket
     }
   }
 

@@ -28,11 +28,15 @@ locals {
   # label and UUID and must never be taken for /foundry.
   data_volume_device = "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(aws_ebs_volume.data.id, "-", "")}"
 
+  party_export_script = replace(file("${path.module}/templates/foundry-party-export.py"), "@PARTY_BUCKET@", local.party_bucket)
+
   user_data = templatefile("${path.module}/templates/user-data.sh", {
     node_bin           = local.node_bin
     foundry_unit       = local.foundry_unit
     proxy_options      = file("${path.module}/templates/foundry-proxy-options.py")
     user_sampler       = file("${path.module}/templates/foundry-users.py")
+    party_reader       = file("${path.module}/templates/foundry-party.cjs")
+    party_export       = local.party_export_script
     proxy_setup        = file("${path.module}/templates/foundry-proxy-setup.sh")
     cert_deploy        = file("${path.module}/templates/foundry-cert-deploy.sh")
     data_volume_device = local.data_volume_device
@@ -40,6 +44,9 @@ locals {
 
   # The host's sampler writes these on its own instance, in one call.
   sampler_tag_keys = ["foundry:users", "foundry:world"]
+
+  party_bucket     = "foundry-party-${local.workloads_account_id}"
+  party_bucket_arn = "arn:aws:s3:::${local.party_bucket}"
 
   # Workloads us-west-2 alerts topic, owned by aws-setup (aws-design §7).
   alerts_topic_arn = "arn:aws:sns:${local.region}:${local.workloads_account_id}:alerts"
@@ -85,9 +92,10 @@ resource "aws_iam_role_policy_attachments_exclusive" "host" {
   depends_on = [aws_iam_role_policy_attachment.host]
 }
 
-# Reads only Foundry's own parameters. There is no KMS statement: SSM decrypts
-# SecureStrings under the account's aws/ssm key for any account principal, so
-# the path scope is the control (aws-design §6.2). Never widen it to *.
+# Reads only Foundry's own parameters, tags its own instance and writes the
+# current party export. There is no KMS statement: SSM decrypts SecureStrings
+# under the account's aws/ssm key for any account principal, so the path scope
+# is the control (aws-design §6.2). Never widen it to *.
 data "aws_iam_policy_document" "host" {
   statement {
     sid = "ReadFoundryParameters"
@@ -129,6 +137,32 @@ data "aws_iam_policy_document" "host" {
       test     = "Null"
       variable = "aws:TagKeys"
       values   = ["false"]
+    }
+  }
+
+  # S3 has no target ec2:InstanceID. The deploy role can replace the host
+  # in its VPC but cannot change this policy to name a new instance.
+  statement {
+    sid       = "PublishPartyExport"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${local.party_bucket_arn}/exports/current/*"]
+
+    condition {
+      test     = "ArnLike"
+      variable = "ec2:SourceInstanceARN"
+      values   = ["arn:aws:ec2:${local.region}:${local.workloads_account_id}:instance/*"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:Ec2InstanceSourceVpc"
+      values   = [data.aws_vpc.default.id]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:PrincipalTag/project"
+      values   = ["foundry"]
     }
   }
 }
@@ -215,11 +249,13 @@ resource "aws_instance" "host" {
           "templates/foundry-proxy-options.py" = "PROXY_OPTIONS"
           "templates/foundry-proxy-setup.sh"   = "PROXY"
           "templates/foundry-users.py"         = "USERS"
+          "templates/foundry-party.cjs"        = "PARTY"
+          "templates/foundry-party-export.py"  = "PARTY_EXPORT"
           "templates/foundry-cert-deploy.sh"   = "HOOK"
         } :
         endswith(file("${path.module}/${script}"), "\n") && !can(regex("(?m)^${terminator}$", file("${path.module}/${script}")))
       ])
-      error_message = "Each script embedded in templates/user-data.sh must end with a newline and must not contain its own heredoc terminator (PROXY_OPTIONS, PROXY, USERS or HOOK) on a line by itself."
+      error_message = "Each script embedded in templates/user-data.sh must end with a newline and must not contain its own heredoc terminator (PROXY_OPTIONS, PROXY, USERS, PARTY, PARTY_EXPORT or HOOK) on a line by itself."
     }
   }
 

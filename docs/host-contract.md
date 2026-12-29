@@ -27,12 +27,65 @@ its request under `/run` so a patch cannot start while EC2 is stopping
 the instance. Boot clears that marker. A failed shutdown check leaves
 the host on without changing packages.
 
+## Party export
+
+First boot and the **proxy** action install the party exporter beside
+the sampler. The shutdown script captures the open world with the
+sampler's local status reader. Reading the world for a stop must not
+publish a sample or change the idle timer. A failed read skips the export.
+
+The [party reader](../infra/templates/foundry-party.cjs) needs
+`/usr/bin/node-24`, Foundry's bundled `classic-level` and access as
+`foundry` to the data directory. It opens only a private copy of the
+world's `data/actors` LevelDB directory. It reads actor records under
+`!actors!` and embedded items under `!actors.items!`. After a Foundry
+upgrade, check these assumptions against the
+[original observations](https://github.com/CraigDevJohnson/foundry/issues/114#issuecomment-8159573787).
+
+- `system.details.members[].uuid` on the single `party` actor gives
+  the order. A character's `system.details.level.value` and the names
+  of its `ancestry` and `class` items give the summary. NPCs, hazards
+  and loot are excluded even if the sheet references them.
+- The eidolon helper stores actor references in
+  `flags.pf2e-eidolon-helper.summoner` and
+  `flags.pf2e-eidolon-helper.eidolon`. A familiar can point to a
+  character through `system.master.id`. An item origin is insufficient
+  to establish a relationship.
+- A portrait must resolve under `/foundry/foundrydata/Data`, outside
+  `icons/`, `systems/` and `modules/`. Reject traversal, links out of
+  the data directory, web addresses and files over 12,000,000 bytes.
+  Inspect PNG, JPEG and WebP signatures regardless of the extension.
+
+The [exporter](../infra/templates/foundry-party-export.py) runs as
+`/usr/local/sbin/foundry-party-export`. Its `world` command calls the
+sampler's two-second status reader. Its `export` command gives
+`/usr/local/sbin/foundry-party.cjs` and `/usr/bin/aws` a shared 24 seconds,
+leaving time for cleanup and logging within 30 seconds. The caller keeps
+the stop lock. The exporter runs both children as `foundry` and stops their
+process groups on timeout, termination or hangup.
+
+Use the host’s Python 3 and AWS CLI v2. Allow space in `/var/tmp`
+for a private database copy and the complete upload. The reader closes
+the file before the CLI sends it. The host needs no npm install or image
+package. The controller makes the small JPEG. See
+[party operations](operations.md#party-exports) for installation,
+outcomes and recovery.
+
 ## Check a change offline
 
 Run `python3 -m unittest discover -s tests -v` from the repository root.
 Run as a non-root user with Bash 4 or newer so the
 [shutdown tests](../tests/test_shutdown_script.py) can exercise the real
 script with a synthetic process list and stand-ins for host commands.
+
+With Node 24, run these commands from the same root. The only npm
+dependencies are for tests. The suite creates disposable LevelDB worlds
+and draws test portraits.
+
+```sh
+npm ci --prefix tests/party --ignore-scripts
+npm test --prefix tests/party
+```
 
 On Linux, follow [Host contract](../.github/workflows/host.yml) with the
 [pinned OpenTofu CLI](../infra/README.md#commands). The workflow reads
@@ -41,6 +94,12 @@ the `host_instance_settings` plan from the [mocked tests](../infra/tests/foundry
 - The extractor enforces EC2’s 16 KiB limit before it decompresses user data.
   `bash -n` checks the script. `systemd-analyze verify` checks the Foundry
   service, renewal timer override, and user sampler service and timer.
+  The extractor also checks the 64 KiB limit for each Systems Manager
+  document and compares the programs installed at boot and by **proxy**.
+- The [party stop tests](../tests/check_party_stops.py) run both shutdown
+  commands as root in a disposable container with no network. Run these
+  only as shown in the workflow. They replace system commands in the
+  container and compare each result with the same stop without an exporter.
 - The [proxy check](../tests/check_proxy_status.py) runs a temporary nginx
   process on local Unix sockets. It checks that both HTTP and HTTPS deny
   `/api/status` while `/join` still works. It needs nginx, curl and OpenSSL.

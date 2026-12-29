@@ -16,6 +16,9 @@
       "Bash(aws login*)",
       "Bash(*--profile root*)",
       "Bash(*PROFILE=root*)",
+      "mcp__aws-mcp__aws___get_presigned_url(aws_profile:workloads-admin)",
+      "mcp__aws-mcp__aws___get_tasks(aws_profile:workloads-admin)",
+      "mcp__aws-mcp__aws___run_script(aws_profile:workloads-admin)",
       "mcp__claude_ai_AWS_MCP"
     ],
     "disableBypassPermissionsMode": "disable"

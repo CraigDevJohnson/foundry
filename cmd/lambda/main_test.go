@@ -74,6 +74,49 @@ func TestValidConfigurationServesWithoutAWS(t *testing.T) {
 	}
 }
 
+// The party bucket is optional, and with one the reads go to the endpoint in
+// the environment with the bucket in the path.
+func TestPartyBucket(t *testing.T) {
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	for _, value := range []string{"a", "Party", "party.bucket", "arn:aws:s3:::party", "party/x"} {
+		handler, err := newHandler(t.Context(), environment(map[string]string{"FOUNDRY_PARTY_BUCKET": value}), log)
+		if handler != nil || err == nil || !strings.Contains(err.Error(), "FOUNDRY_PARTY_BUCKET") {
+			t.Fatalf("%q: handler=%v err=%v", value, handler, err)
+		}
+	}
+
+	var asked []string
+	standIn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Method+" "+r.URL.Path+" "+r.URL.Query().Get("prefix"))
+		io.WriteString(w, `<ListBucketResult><Contents><Key>exports/current/test-world</Key></Contents></ListBucketResult>`)
+	}))
+	defer standIn.Close()
+	t.Setenv("AWS_ENDPOINT_URL", standIn.URL)
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	handler, err := newHandler(t.Context(), environment(map[string]string{
+		"FOUNDRY_PARTY_BUCKET": "party-bucket", "FOUNDRY_SITE_ROLE_ARN": "arn:aws:iam::123456789012:role/site-dev-server",
+	}), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := lambdaurl.Wrap(handler.Router())(t.Context(), events.LambdaFunctionURLRequest{
+		RawPath: "/parties",
+		RequestContext: events.LambdaFunctionURLRequestContext{
+			HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: http.MethodGet},
+			Authorizer: &events.LambdaFunctionURLRequestContextAuthorizerDescription{IAM: &events.LambdaFunctionURLRequestContextAuthorizerIAMDescription{
+				UserARN: "arn:aws:sts::123456789012:assumed-role/site-dev-server/site",
+			}},
+		},
+	})
+	if err != nil || response.Body != `{"worlds":["test-world"]}`+"\n" {
+		t.Fatalf("%+v %v", response, err)
+	}
+	if len(asked) != 1 || asked[0] != "GET /party-bucket exports/current/" && asked[0] != "GET /party-bucket/ exports/current/" {
+		t.Fatalf("asked %q", asked)
+	}
+}
+
 // Only the schedule's exact input runs the idle check. Everything else goes to
 // the routes, as it did before the check, whatever a caller of the Function URL
 // puts in its request.

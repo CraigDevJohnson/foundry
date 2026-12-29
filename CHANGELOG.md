@@ -6,6 +6,13 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- After a clean shutdown the host exports the open world's party. Both
+  controllers can serve the [party and small portraits](docs/status-api.md#party-reads)
+  to their own site while the host is off. A failed export leaves the stop
+  unchanged. [Rollout](infra/README.md#party-storage) needs the bootstrap,
+  host role, Deploy and proxy steps (refs #115, #117).
+- Claude Code asks when a local AWS MCP call selects `workloads-admin`.
+  Routine inspection uses `workloads-readonly` by default (#116).
 - Both [status routes](docs/status-api.md#the-open-world) can now say when
   Foundry is on with no game open. The optional `checks.no_world` flag lets
   The Lobby hide the join link without changing `ready` or `join_url` (#108).

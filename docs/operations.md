@@ -56,8 +56,8 @@ These are the Start session and End session actions in
 recovery point is the last scheduled snapshot, and the next one holds the
 finished session (Craig's choice, 2026-10-16, [#7](https://github.com/CraigDevJohnson/foundry/issues/7)).
 
-In The Lobby, use `/foundry` for status and the join link. Only Foundry Admin
-at `/foundry/admin` offers **Start Foundry** and **Stop Foundry**. See
+In The Lobby, use `/foundry` for status and the join link. Members with
+`foundry-admin` also see **Start Foundry** and **Stop Foundry** there. See
 [who has access](../CONTEXT.md#operator) and
 [how the controller handles these requests](#the-lobbys-controller).
 
@@ -77,7 +77,8 @@ disconnects everyone. A host that nobody stops [stops by itself](#idle-stop)
 after an hour with nobody connected.
 
 `host:stop` runs the parameterless `foundry-shutdown` document through SSM Run
-Command. The [shutdown script](../infra/templates/foundry-shutdown.sh) runs
+Command. The [shutdown script](../infra/templates/foundry-shutdown.sh) checks
+which world is open for the [party export](#party-exports), then runs
 `systemctl stop foundry.service`. It leaves processes outside the unit alone.
 It checks port 30000 for listeners and scans `/proc` for possible writers
 up to 90 times, waiting one second between checks. A process blocks the
@@ -90,9 +91,10 @@ stop if any of these conditions holds.
 - Its command line names `foundryvtt`, `/foundry/` or `--dataPath`.
 
 Once both checks pass, `sync -f /foundry` flushes the volume and reports
-writeback errors. Only then does the task stop the instance.
+writeback errors. After a successful flush, the host can try the
+[party export](#party-exports) before the task stops the instance.
 
-The host stays on if any step fails. This includes a process the script
+The host stays on if a shutdown check fails. This includes a process the script
 can't inspect or a PID reused during the scan. Read the Run Command output.
 Even an idle shell in `/foundry` can block the stop. Run `cd /` in that shell.
 If you started Foundry outside the unit, shut it down cleanly where you
@@ -128,6 +130,130 @@ The role's trust policy pins the environment, so this rule keeps other
 branches from getting the role. Craig chose to allow runs without a required
 reviewer on 2026-10-09. Like Deploy, Host control names its role and allowed
 AWS account in the workflow.
+
+## Party exports
+
+The shared shutdown script publishes the [open world's party](status-api.md#party-reads)
+on a clean stop through `foundry-shutdown` or `foundry-stop`. The idle
+stop and the OS patch use the same script. It reads the world ID locally
+before stopping the service. If the world is closed, unknown or invalid,
+it leaves all exports alone.
+With a valid world but no Party sheet or an empty sheet, it publishes an
+empty party. An unreadable database or an ambiguous sheet fails the export.
+
+After the service is down, no writer or listener remains and the flush has
+succeeded, the exporter reads a private temporary copy. It uploads one
+complete file and removes the temporary data. The export has a 30-second
+budget. An export error or timeout leaves the stop's messages, exit code
+and power-off unchanged. A successful stop alone tells you nothing about
+publication.
+
+### Read the outcome
+
+In a private Session Manager shell on the host, read the last available
+entries with `sudo journalctl -t foundry-party -n 10 --no-pager`.
+Match the timestamp to the stop. The
+[exporter](../infra/templates/foundry-party-export.py) logs only an
+outcome and, on success, counts. The stop's normal output stays the same.
+
+| Journal entry | What to check |
+| --- | --- |
+| `published members=N companions=N portraits=N` | The upload succeeded. Zero members clears the previous party. Portraits count original images, including companions. |
+| `skipped, no world open` | Foundry reported no open world. |
+| `skipped, open world unknown` | The local status read failed or gave an invalid world ID. Check the sampler after the next start. |
+| `not published` | No upload began. Check free space in `/var/tmp`, the installed reader, and the [database layout](host-contract.md#party-export), especially after an upgrade. |
+| `upload unconfirmed` | The CLI did not confirm the upload. Check the current export time through the site before taking action. A lost reply can mean the new export is already current. |
+
+The last two outcomes can end with `, out of time`, `, interrupted`
+or `, internal error`. Check the host's network and S3 grant for repeated
+upload failures. Keep the last good export until the next clean stop
+replaces it. A missing journal entry proves nothing, for example after
+a reboot without persistent logs or before the proxy action installed the
+exporter. Use the signed read below to check what the site can see.
+
+The exporter removes its private folder on failure, timeout, hangup or
+termination. A power loss or `SIGKILL` can prevent that cleanup. After
+such an interruption check for leftover `/var/tmp/foundry-party-*`
+folders in a private session. Confirm that no export is using a folder
+before removing it.
+
+Foundry has no export alarm. To check an unconfirmed upload, verify the
+`project=foundry` tag on the instance role and that EC2 issued its
+credentials in the expected account, Region and VPC. See the
+[access table](../infra/README.md#party-storage).
+
+### Install and check
+
+Complete the [infrastructure steps](../infra/README.md#roll-out-party-exports)
+first. Craig approves each live step, including the check of a real party.
+
+1. Confirm nobody is playing or preparing. Run **Host control** with
+   **proxy** to install the exporter on an existing host. This action
+   also runs the usual [proxy checks](#the-reverse-proxy).
+2. For the Owner's check, open a world, then stop it from The Lobby after
+   confirming nobody is playing or preparing. Check the normal stop
+   result and that EC2 reports the host stopped.
+3. Read `GET /parties/{world}` through the configured site's signed
+   controller client. Compare the export time with this stop to rule out
+   an older success. A direct operator request cannot stand in for the
+   site role. Confirm the member and companion counts privately. If
+   portraits are present, check the first read of the largest one and a
+   repeat read. When the host is next available, check the
+   [journal entry](#read-the-outcome) for this stop.
+   Record counts and yes or no only on
+   [#115](https://github.com/CraigDevJohnson/foundry/issues/115).
+   Keep names, IDs, pictures, raw responses and file paths out of issues
+   and workflow logs.
+
+### Portrait timeouts
+
+The first read of each portrait after every publication has to resize
+the original. A large image can exceed the site's five-second wait.
+If the controller saves the JPEG, a later read can use it. If Lambda
+ends the invocation at ten seconds before the save, every attempt may
+time out. A [Lambda timeout counts as a function error](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html).
+One error in five minutes can trigger `foundry-<env>-controller-failing`.
+
+Compare the timeout with the first portrait request in a private session.
+Check whether the party manifest and other portraits still work. Avoid
+repeated requests for a picture that times out. Check the
+original's size and dimensions privately before changing the picture or
+the controller's memory setting.
+
+### Remove a world's export
+
+Get Craig's approval for this deletion. With no export in progress,
+remove the exact current object first. That retires all of its portrait
+URLs. Then remove only that world's cache prefix, including the trailing
+slash. A later shutdown with that world open can publish a new party.
+
+Run in a private Bash session. Enter the exact world folder ID when prompted.
+
+```bash
+(
+  set -euo pipefail
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+  export AWS_PROFILE=workloads-admin AWS_REGION=us-west-2
+  account=$(aws sts get-caller-identity --query Account --output text)
+  [[ "$account" == 793680745829 ]] || exit 1
+  bucket="foundry-party-$account"
+  IFS= read -rs -p 'Enter the world ID to remove  ' world
+  printf '\n'
+  [[ "$world" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || exit 1
+  key="exports/current/$world"
+  aws s3api delete-object --bucket "$bucket" --key "$key" >/dev/null
+  aws s3 rm "s3://$bucket/exports/small/$world/" --recursive --only-show-errors
+  aws s3api list-objects-v2 --bucket "$bucket" --prefix "$key" --output json |
+    jq -e --arg key "$key" '[.Contents[]? | select(.Key == $key)] | length == 0'
+  aws s3api list-objects-v2 --bucket "$bucket" --prefix "exports/small/$world/" --output json |
+    jq -e '[.Contents[]?] | length == 0'
+)
+```
+
+Both checks should print `true`. A signed request for that world should
+now return `404 no_party`. If a concurrent read recreated a cached JPEG,
+the missing current object still prevents the controller from serving it.
+The cache lifecycle removes remaining copies after seven days.
 
 ## Diagnose the host
 
@@ -175,7 +301,7 @@ The alarms also report recovery. None stops the host; the
 | `foundry-idle-check-failed` | Two checks in a row failed, so a forgotten host won't stop. Read the `idle_check` lines in the prod [controller log](#the-lobbys-controller) and see [Idle stop](#idle-stop). |
 | `foundry-dev-controller-change-failed` or `foundry-prod-controller-change-failed` | Check the matching [controller log](#the-lobbys-controller) for the `start` or `stop` outcome. For `sent_not_recorded`, check the command ID before retrying. The stop was sent even though its tags were not saved. |
 | `foundry-status-check-failed` | Check the instance and system status checks in EC2. |
-| `foundry-<env>-controller-failing` | Check the function log for a crash, timeout or configuration error. |
+| `foundry-<env>-controller-failing` | Check the function log for a crash, timeout or configuration error, including a [slow portrait](#portrait-timeouts). |
 | `foundry-stop-failed` | Check the [Systems Manager command output](#the-lobbys-controller). This EventBridge rule reports a stop that failed after the controller sent it, for a Member or for the [idle stop](#idle-stop). |
 
 The snapshot alarm counts [DLM completions](https://docs.aws.amazon.com/ebs/latest/userguide/monitor-dlm-cw-metrics.html)

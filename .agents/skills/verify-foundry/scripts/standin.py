@@ -4,10 +4,11 @@
 `control-foundry launch` starts this file; nothing else should. On loopback
 ports the operating system picks, it serves:
 
-- one endpoint for EC2 and Systems Manager. It answers only the calls the
+- one endpoint for EC2, Systems Manager and S3. It answers only the calls the
   controller's role may make (docs/status-api.md) and refuses every other
   one. It also refuses to proxy anything, and records the attempt, so the
-  controller can reach nothing outside this computer;
+  controller can reach nothing outside this computer. party.py holds the
+  bucket of party exports;
 - Foundry's join page over HTTPS, with a certificate made for this run;
 - the Lambda Runtime API, so the same binary runs as it does on Lambda;
 - a control interface for control-foundry: it sets what the stand-in host
@@ -22,6 +23,7 @@ import argparse
 import collections
 import datetime
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,10 @@ import time
 import urllib.parse
 import uuid
 from xml.sax.saxutils import escape
+
+sys.dont_write_bytecode = True
+
+import party
 
 ACCOUNT = '123456789012'
 REGION = 'us-west-2'
@@ -58,7 +64,7 @@ COMMAND_STATUSES = ('Pending', 'InProgress', 'Delayed', 'Cancelling', 'Success',
 # What `world stop-command` can make the record of a command say it is about.
 RECORD_FIELDS = {'document': 'DocumentName', 'command_id': 'CommandId', 'instance': 'InstanceId'}
 OPERATIONS = ('DescribeInstances', 'StartInstances', 'CreateTags',
-              'DescribeInstanceInformation', 'SendCommand', 'GetCommandInvocation')
+              'DescribeInstanceInformation', 'SendCommand', 'GetCommandInvocation') + party.OPERATIONS
 # The probe reads at most 64 KiB of the join page (internal/status/http.go).
 OVERSIZE_BYTES = 64 * 1024 + 1
 # Longer than the 3 seconds each provider call and the probe get.
@@ -79,14 +85,15 @@ class ControlError(Exception):
 
 
 class World:
-    """What the stand-in host looks like to EC2 and Systems Manager."""
+    """What the stand-in host looks like to EC2 and Systems Manager, and the party exports S3 holds."""
 
     def __init__(self, instance_id):
         self.instance_id = instance_id
         self.reset()
 
     def reset(self):
-        """A host stopped two hours after it last started, with no stop on record."""
+        """A host stopped two hours after it last started, with no stop on
+        record and no party export."""
         self.host = 'stopped'
         self.launched = utc_now() - datetime.timedelta(hours=2)
         self.tags = {'Name': 'foundry', 'project': 'foundry'}
@@ -96,6 +103,7 @@ class World:
         self.records = {}
         self.faults = {}
         self.deferred = None
+        self.party = party.PartyBucket()
 
     def view(self):
         command = None
@@ -104,7 +112,11 @@ class World:
             command = {'id': command_id, 'status': self.commands[command_id]}
         deferred = None
         if self.deferred:
-            deferred = 'host %s after the next %s' % (self.deferred['state'], self.deferred['after'])
+            wanted = ','.join('%s=%s' % item for item in sorted((self.deferred.get('after_params') or {}).items()))
+            deferred = '%s after the next %s' % (
+                'host ' + self.deferred['state'] if self.deferred['op'] == 'host'
+                else 'party ' + self.deferred['action'],
+                self.deferred['after'] + (' with ' + wanted if wanted else ''))
         return {
             'instance_id': self.instance_id,
             'host': self.host,
@@ -115,15 +127,26 @@ class World:
             'stop_command': command,
             'faults': dict(self.faults),
             'deferred': deferred,
+            'party': self.party.view(),
         }
 
-    def called(self, operation):
-        """Apply a host change that was set to follow the next call of this
-        operation: someone else changing the host between two of the
-        controller's calls."""
-        if self.deferred and self.deferred['after'] == operation:
+    def called(self, operation, params):
+        """Apply a change that was set to follow the next such call: someone
+        else changing the host or the export between two of the controller's
+        calls."""
+        if self.deferred and self.deferred['after'] == operation and all(
+                str(params.get(key)) == value for key, value in (self.deferred.get('after_params') or {}).items()):
             change, self.deferred = dict(self.deferred, after=None), None
             self.change(change)
+
+    def defer(self, request):
+        """Keep a change that waits for a call. False when it waits for none."""
+        if not request.get('after'):
+            return False
+        if request['after'] not in OPERATIONS:
+            raise ControlError('--after takes one of: ' + ', '.join(OPERATIONS))
+        self.deferred = dict(request)
+        return True
 
     def change(self, request):
         op = request.get('op')
@@ -133,10 +156,7 @@ class World:
             state = request.get('state')
             if state != 'absent' and state not in HOST_STATES:
                 raise ControlError('host must be absent or one of: ' + ', '.join(HOST_STATES))
-            if request.get('after'):
-                if request['after'] not in OPERATIONS:
-                    raise ControlError('--after takes one of: ' + ', '.join(OPERATIONS))
-                self.deferred = dict(request)
+            if self.defer(request):
                 return
             if request.get('no_launch_time'):
                 self.launched = None
@@ -163,6 +183,10 @@ class World:
         elif op == 'idle-since':
             moment = utc_now() - datetime.timedelta(seconds=float(request['ago']))
             self.tags[IDLE_SINCE_TAG] = rfc3339(moment)
+        elif op == 'party':
+            self.party.check(request)
+            if not self.defer(request):
+                self.party.change(request)
         elif op == 'fault':
             operation, code = request.get('operation'), request.get('code')
             if operation not in OPERATIONS:
@@ -282,15 +306,18 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
         self.trailers = {}
         if 'chunked' not in self.headers.get('Transfer-Encoding', '').lower():
             return self.rfile.read(int(self.headers.get('Content-Length') or 0))
+        return self.read_chunks(self.rfile)
+
+    def read_chunks(self, stream):
         chunks = []
         while True:
-            size = int(self.rfile.readline().split(b';', 1)[0].strip() or b'0', 16)
+            size = int(stream.readline().split(b';', 1)[0].strip() or b'0', 16)
             if size == 0:
                 break
-            chunks.append(self.rfile.read(size))
-            self.rfile.readline()
+            chunks.append(stream.read(size))
+            stream.readline()
         while True:
-            line = self.rfile.readline()
+            line = stream.readline()
             if line in (b'\r\n', b'\n', b''):
                 break
             name, _, value = line.decode('latin-1').partition(':')
@@ -315,13 +342,16 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
 
 
 class AWSHandler(QuietHandler):
-    """EC2 (Query protocol, XML answers) and Systems Manager (JSON 1.1) at one
-    address, as AWS_ENDPOINT_URL points both clients here."""
+    """EC2 (Query protocol, XML answers), Systems Manager (JSON 1.1) and S3
+    (REST, the bucket in the path) at one address, as AWS_ENDPOINT_URL points
+    all three clients here. EC2 and Systems Manager take only POST /."""
 
     def do_POST(self):
         body = self.read_body()
         if not self.path.startswith('/'):
             return self.refuse_proxy(self.path)
+        if self.path != '/':
+            return self.answer_s3(body)
         target = self.headers.get('X-Amz-Target', '')
         if target.startswith('AmazonSSM.'):
             try:
@@ -340,11 +370,20 @@ class AWSHandler(QuietHandler):
         self.refuse_proxy(self.path)
 
     def do_GET(self):
+        body = self.read_body()
         if self.path.startswith('/'):
-            return self.reply(404, {'error': 'the stand-in AWS endpoint answers the AWS APIs only'})
+            return self.answer_s3(body)
         self.refuse_proxy(self.path)
 
     do_HEAD = do_PUT = do_DELETE = do_GET
+
+    def answer_s3(self, body):
+        if 'aws-chunked' in self.headers.get('Content-Encoding', ''):
+            body = self.read_chunks(io.BytesIO(body))
+        self.asked = party.Asked(self.command, self.path, self.headers, body)
+        status, (content, headers) = self.answer('s3', self.asked.operation, self.asked.params)
+        headers = dict(headers, **{'x-amz-request-id': uuid.uuid4().hex[:16].upper()})
+        self.reply(status, content, headers.pop('Content-Type', 'application/xml'), headers)
 
     def refuse_proxy(self, target):
         """The controllers name this address as their proxy, so anything they
@@ -367,28 +406,32 @@ class AWSHandler(QuietHandler):
                 handler = getattr(self, service + '_' + operation, None)
                 if handler is None:
                     # The controller's role allows no other call.
-                    status, code = (403, 'UnauthorizedOperation') if service == 'ec2' else (400, 'AccessDeniedException')
+                    status, code = {'ec2': (403, 'UnauthorizedOperation'), 'ssm': (400, 'AccessDeniedException'),
+                                    's3': (403, 'AccessDenied')}[service]
                     message, outcome = 'the controller role may not call ' + operation, 'refused ' + code
                 else:
                     status, code, message, outcome = handler(app.world, params)
             if not quiet:
-                app.world.called(operation)
+                app.world.called(operation, params)
         if fault and fault['code'] == 'hang':
             # The caller's own time limit is shorter, so it gives up on this call.
             time.sleep(HANG_SECONDS)
             return 500, self.error(service, 'InternalError', 'answered too late')
         app.record_call(service, operation, params, status, outcome, quiet)
-        return status, code if status == 200 else self.error(service, code, message)
+        return status, code if message is None else self.error(service, code, message)
 
     @staticmethod
     def error(service, code, message):
+        if service == 's3':
+            return ('<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>%s</Code><Message>%s</Message></Error>'
+                    % (escape(code), escape(message))).encode(), {}
         if service == 'ec2':
             return ('<?xml version="1.0" encoding="UTF-8"?>\n<Response><Errors><Error><Code>%s</Code>'
                     '<Message>%s</Message></Error></Errors><RequestID>%s</RequestID></Response>'
                     % (escape(code), escape(message), uuid.uuid4()))
         return {'__type': code, 'message': message}
 
-    # Each handler returns (200, answer, None, outcome) or (status, code, message, outcome).
+    # Each handler returns (status, answer, None, outcome) or (status, code, message, outcome).
 
     def ec2_DescribeInstances(self, world, params):
         if world.host == 'absent' or params.get('InstanceId.1') != world.instance_id:
@@ -479,6 +522,17 @@ class AWSHandler(QuietHandler):
                   'StatusDetails': status, 'StandardOutputContent': '', 'StandardErrorContent': ''}
         answer.update(world.records.get(params['CommandId'], {}))
         return 200, answer, None, 'status ' + status
+
+    def s3_ListObjectsV2(self, world, params):
+        return world.party.list(self.asked)
+
+    def s3_GetObject(self, world, params):
+        return world.party.get(self.asked)
+
+    s3_HeadObject = s3_GetObject
+
+    def s3_PutObject(self, world, params):
+        return world.party.put(self.asked)
 
     @staticmethod
     def no_instance(instance_id):
@@ -698,6 +752,7 @@ def controller_environment(args, app, extra):
         'FOUNDRY_AWS_REGION': REGION,
         'FOUNDRY_INSTANCE_ID': args.instance_id,
         'FOUNDRY_HTTPS_URL': 'https://127.0.0.1:%d/join' % app.ports['join'],
+        'FOUNDRY_PARTY_BUCKET': party.BUCKET,
         'AWS_ENDPOINT_URL': aws,
         'AWS_IGNORE_CONFIGURED_ENDPOINT_URLS': 'false',
         'AWS_ACCESS_KEY_ID': 'standin',

@@ -34,6 +34,18 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Lint the deploy script
         run: shellcheck scripts/deploy.sh
+      - name: Test the party stand-in and JPEG checks
+        run: python3 -B .agents/skills/verify-foundry/scripts/test_party.py -v
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+      - name: Test the party reader on a real actor database
+        working-directory: tests/party
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm test
       - name: Set up OpenTofu
         uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
@@ -56,6 +68,14 @@ jobs:
           shellcheck "$root"/*.sh
           python3 tests/check_patch_script.py "$root"
           python3 tests/check_proxy_status.py "$root"
+
+          # Root in a container with no network: the export drops to the
+          # foundry account, and the check replaces host programs.
+          docker run --rm --network none \
+            --mount "type=bind,src=$root,dst=/render,readonly" \
+            --mount "type=bind,src=$PWD,dst=/repo,readonly" --workdir /repo \
+            node:24.19.0-bookworm@sha256:4196d66a565c6f195728d9952f161f4adfe2ad753052a08b7ec7f1c5a6bda42b \
+            python3 -B tests/check_party_stops.py /render
 
           # The drop-in must supply the timer's only schedule.
           units="$root/etc/systemd/system"

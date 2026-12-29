@@ -7,7 +7,7 @@ The recipes here cover Foundry's controller. Read this index before driving, the
 - Run every command from the repository root. `control-foundry` means `.agents/skills/verify-foundry/scripts/control-foundry`.
 - Start a run with `control-foundry launch` and wait for `Run <id> is live.`
 - Run `control-foundry doctor` and require exit 0.
-- The baseline stand-in host is `stopped`, with its agent online, its join page up, no stop recorded and no faults.
+- The baseline stand-in host is `stopped`, with its agent online, its join page up, no stop recorded, no party export and no faults.
 - The stand-in instance is `i-0123456789abcdef0` in account `123456789012`. The Member in examples is `member@example.com`. Use no real ID, address or name.
 - Never send a request to port 8083 of this computer or to anything `task run` started: it acts on the real host with real credentials. Each feature file names that entry point only to say which `control-foundry` command stands for it.
 - Never drive a run you did not launch. With several runs live, add `--run <id>` to every command.
@@ -19,7 +19,7 @@ The recipes here cover Foundry's controller. Read this index before driving, the
 - `control-foundry request` is the local port, the way an operator's curl reaches the controller. `control-foundry invoke` is Lambda, the way The Lobby's site reaches it. They are separate entry points. `control-foundry idle-check` is the third: the event that the `foundry-idle-stop` rule sends.
 - A `request`, an `invoke` or an `idle-check` exits 0 whatever the answer, unless it carries `--expect-...` options. Every one in a recipe carries them. They check that one exchange: the answer, the AWS calls the controller made for it and the log lines it wrote for it. The command exits 1 when one does not hold.
 - An expectation that is empty or has an empty part, names no AWS operation or check the helper knows, or is given twice where only one can hold, is refused with exit status 2: it would check nothing.
-- `control-foundry world ...` sets what EC2 and Systems Manager report. Each recipe says which real event a world change stands for.
+- `control-foundry world ...` sets what EC2, Systems Manager and S3 report. Each recipe says which real event a world change stands for.
 - `control-foundry doctor` and the read behind an `expect` are the helper's own reads. They set off no world change that waits for a call (`--after`), and `expect --calls`, `--log` and `--never-logged` leave them out.
 - Run curl and controller configuration checks through `control-foundry cli '...'` in single quotes so the helper's shell expands `$VF_URL` and `$VF_CONTROLLER`.
 - Time rules are reached with `--launched-ago`, `--requested-ago` and `world idle-since`. Never wait for one.
@@ -55,6 +55,7 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Start session](./start-session.md) covers `POST /server/start` on both entry points: the start, nothing to start, the refusals, a start that someone else made first, and who asked.
 - [End session](./end-session.md) covers `POST /server/stop` on both entry points: the confirmation, the stop command and its record, how the status follows it, the refusals, a missing host, and who asked.
 - [Idle stop](./idle-stop.md) covers the scheduled idle check: the timer, the stop it sends after 60 minutes, what ends the timer, a look that can't tell, and `idle_stop_at` in `GET /admin/server`.
+- [Party](./party.md) covers `GET /parties`, `GET /parties/{world}` and the portraits: the current export, the crop, the kept copy, a replaced export, S3 failures, and who may read.
 - [The controller on your computer](./local-listener.md) covers the local port's own guards: loopback only, the Host check, cross-origin requests, and settings that stop it before it serves.
 
 ## Not mapped yet
