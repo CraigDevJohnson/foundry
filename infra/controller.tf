@@ -53,7 +53,7 @@ locals {
   # The controller keeps the latest stop and the idle timer on the host under
   # these tags (internal/status). The provider ignores them, so a plan never
   # removes them.
-  controller_tag_keys = ["foundry:stop-command", "foundry:stop-requested", "foundry:idle-since"]
+  controller_tag_keys = ["foundry:stop-command", "foundry:stop-requested", "foundry:stop-by", "foundry:idle-since"]
 
   # The dev and prod controllers act on the same host, so only one runs the
   # idle check (ADR 0009).
@@ -156,9 +156,6 @@ data "aws_iam_policy_document" "controller" {
     ]
   }
 
-  # The stop's command ID and time go on the host's own tags, so the status
-  # can follow it with GetCommandInvocation, and so does the idle timer. Only
-  # those three tags, and only on the host.
   statement {
     sid       = "RecordStopOnHost"
     actions   = ["ec2:CreateTags"]

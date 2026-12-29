@@ -3,6 +3,8 @@ package control
 import (
 	"context"
 	"errors"
+	"maps"
+	"strconv"
 	"testing"
 	"time"
 
@@ -248,42 +250,55 @@ func TestAnAcceptedStartAfterAnother(t *testing.T) {
 	}
 }
 
-// Stop sends only the stop document, with no parameters, to only the
-// configured host, with a 60-second delivery timeout, then records the
-// command's ID and when it was sent on only the host's two stop tags.
 func TestStop(t *testing.T) {
-	sent := false
-	s := &Service{
-		InstanceID: instanceID,
-		SSM: sendFunc(func(ctx context.Context, in *ssm.SendCommandInput) (*ssm.SendCommandOutput, error) {
-			if aws.ToString(in.DocumentName) != "foundry-stop" || aws.ToString(in.DocumentVersion) != "$LATEST" ||
-				len(in.InstanceIds) != 1 || in.InstanceIds[0] != instanceID || len(in.Targets) != 0 || len(in.Parameters) != 0 ||
-				aws.ToInt32(in.TimeoutSeconds) != 60 || aws.ToString(in.Comment) != "why" || in.ServiceRoleArn != nil || in.OutputS3BucketName != nil {
-				t.Errorf("unscoped stop: %+v", in)
+	for by, recorded := range map[status.StopOrigin]string{
+		status.StopByIdle:  "idle",
+		status.StopByLobby: "lobby",
+		status.StopByOther: "",
+	} {
+		t.Run("by "+strconv.Quote(recorded), func(t *testing.T) {
+			sent, writes := false, 0
+			s := &Service{
+				InstanceID: instanceID,
+				SSM: sendFunc(func(ctx context.Context, in *ssm.SendCommandInput) (*ssm.SendCommandOutput, error) {
+					if aws.ToString(in.DocumentName) != "foundry-stop" || aws.ToString(in.DocumentVersion) != "$LATEST" ||
+						len(in.InstanceIds) != 1 || in.InstanceIds[0] != instanceID || len(in.Targets) != 0 || len(in.Parameters) != 0 ||
+						aws.ToInt32(in.TimeoutSeconds) != 60 || aws.ToString(in.Comment) != "why" || in.ServiceRoleArn != nil || in.OutputS3BucketName != nil {
+						t.Errorf("unscoped stop: %+v", in)
+					}
+					checkDeadline(t, ctx)
+					sent = true
+					return &ssm.SendCommandOutput{Command: &ssmtypes.Command{CommandId: aws.String(commandID)}}, nil
+				}),
+				EC2: tagFunc(func(ctx context.Context, in *ec2.CreateTagsInput) (*ec2.CreateTagsOutput, error) {
+					if !sent {
+						t.Error("the stop was recorded before it was sent")
+					}
+					writes++
+					tags := map[string]string{}
+					for _, tag := range in.Tags {
+						if tag.Value == nil {
+							t.Errorf("%s was written without a value", aws.ToString(tag.Key))
+						}
+						tags[aws.ToString(tag.Key)] = aws.ToString(tag.Value)
+					}
+					want := map[string]string{
+						"foundry:stop-command":   commandID,
+						"foundry:stop-requested": "2026-10-14T09:30:05Z",
+						"foundry:stop-by":        recorded,
+					}
+					if len(in.Resources) != 1 || in.Resources[0] != instanceID || len(in.Tags) != 3 || !maps.Equal(tags, want) {
+						t.Errorf("recorded %v on %v, want %v on the host", tags, in.Resources, want)
+					}
+					checkDeadline(t, ctx)
+					return &ec2.CreateTagsOutput{}, nil
+				}),
+				Now: func() time.Time { return sentAt },
 			}
-			checkDeadline(t, ctx)
-			sent = true
-			return &ssm.SendCommandOutput{Command: &ssmtypes.Command{CommandId: aws.String(commandID)}}, nil
-		}),
-		EC2: tagFunc(func(ctx context.Context, in *ec2.CreateTagsInput) (*ec2.CreateTagsOutput, error) {
-			if !sent {
-				t.Error("the stop was recorded before it was sent")
+			if command, err := s.Stop(context.Background(), "why", by); command != commandID || err != nil || writes != 1 {
+				t.Fatalf("%q %v after %d tag writes", command, err, writes)
 			}
-			tags := map[string]string{}
-			for _, tag := range in.Tags {
-				tags[aws.ToString(tag.Key)] = aws.ToString(tag.Value)
-			}
-			if len(in.Resources) != 1 || in.Resources[0] != instanceID || len(in.Tags) != 2 ||
-				tags[status.StopCommandTag] != commandID || tags[status.StopRequestedTag] != "2026-10-14T09:30:05Z" {
-				t.Errorf("unscoped record: %+v", in)
-			}
-			checkDeadline(t, ctx)
-			return &ec2.CreateTagsOutput{}, nil
-		}),
-		Now: func() time.Time { return sentAt },
-	}
-	if command, err := s.Stop(context.Background(), "why"); command != commandID || err != nil {
-		t.Fatalf("%q %v", command, err)
+		})
 	}
 }
 
@@ -306,7 +321,7 @@ func TestStopIsRecordedOnItsOwnTime(t *testing.T) {
 			return &ec2.CreateTagsOutput{}, nil
 		}),
 	}
-	if command, err := s.Stop(ctx, "why"); command != commandID || err != nil {
+	if command, err := s.Stop(ctx, "why", status.StopByLobby); command != commandID || err != nil {
 		t.Fatalf("%q %v", command, err)
 	}
 }
@@ -337,7 +352,7 @@ func TestStopFailures(t *testing.T) {
 					return nil, nil
 				}),
 			}
-			command, err := s.Stop(context.Background(), "why")
+			command, err := s.Stop(context.Background(), "why", status.StopByLobby)
 			if command != "" || err == nil || errors.Is(err, ErrStopNotRecorded) || (test.want != nil && !errors.Is(err, test.want)) {
 				t.Fatalf("%q %v", command, err)
 			}
@@ -358,7 +373,7 @@ func TestStopNotRecorded(t *testing.T) {
 			return nil, failure
 		}),
 	}
-	command, err := s.Stop(context.Background(), "why")
+	command, err := s.Stop(context.Background(), "why", status.StopByLobby)
 	if command != commandID || !errors.Is(err, ErrStopNotRecorded) || !errors.Is(err, failure) {
 		t.Fatalf("%q %v", command, err)
 	}

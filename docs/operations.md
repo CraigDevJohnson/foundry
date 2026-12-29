@@ -1074,3 +1074,44 @@ aws logs tail /aws/lambda/foundry-prod-controller --profile workloads-admin --si
 
 A rebuild changes the instance ID the functions watch. The rebuild's Deploy
 plan updates them, so apply it in full.
+
+### The last run
+
+The controller writes three tags on the host in one `CreateTags` call for each
+stop it sends.
+
+| Tag | Value |
+| --- | --- |
+| `foundry:stop-command` | The Systems Manager command ID |
+| `foundry:stop-requested` | The time of the stop request in UTC |
+| `foundry:stop-by` | `idle` for the [idle check](#idle-stop), `lobby` for the site's role, or empty for any other caller |
+
+While the host is stopped, [admin status](status-api.md#get-adminserver) uses
+EC2's launch time and the last two tags for `last_run`. Host control runs
+`task host:stop`. That task and a stop in the EC2 console leave the tags alone.
+A request from this run still appears even if its shutdown failed.
+
+Merging the pull request changes nothing in AWS. Craig performs the following
+steps. **Apply bootstrap before Deploy.** Otherwise EC2 refuses the three-tag
+write. The host still gets the command, but the controller can't follow it
+and logs `sent_not_recorded`.
+
+1. Apply [`infra/bootstrap`](../infra/README.md#the-deploy-role) by hand. The
+   plan must add `foundry:stop-by` to `foundry-workload-boundary`. Check the
+   deploy role's inline policy if it appears in the plan. It refers to the
+   boundary by ARN and needs no new permission. Stop for any other changes.
+2. Start and approve [Deploy](../infra/README.md#the-controller). Check that
+   the plan updates both controllers and their inline policies.
+3. With nobody playing or preparing, start the host and stop it from The Lobby.
+   Once EC2 reports `stopped`, set `INSTANCE_ID` to the current Foundry host ID
+   and read the three tags. Keep the output private.
+
+```sh
+aws ec2 describe-tags --profile workloads-readonly --region us-west-2 \
+  --filters "Name=resource-id,Values=${INSTANCE_ID:?Set INSTANCE_ID to the Foundry host ID}" \
+    Name=key,Values=foundry:stop-command,foundry:stop-requested,foundry:stop-by \
+  --query 'Tags[].[Key,Value]' --output text
+```
+
+Check that the command ID is present, the request time matches this stop and
+`foundry:stop-by` is `lobby`.

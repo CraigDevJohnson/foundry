@@ -78,7 +78,7 @@ func (u unchanged) Start(context.Context) (string, error) {
 	return "", errors.New("unexpected start")
 }
 
-func (u unchanged) Stop(context.Context, string) (string, error) {
+func (u unchanged) Stop(context.Context, string, status.StopOrigin) (string, error) {
 	u.t.Error("the host was stopped")
 	return "", errors.New("unexpected stop")
 }
@@ -578,6 +578,123 @@ func TestSlowProvidersStillAnswerInTime(t *testing.T) {
 				t.Fatalf("%+v", a)
 			}
 		})
+	}
+}
+
+func TestLastRun(t *testing.T) {
+	const (
+		noTag   = "-"
+		command = "0b1c2d3e-0000-4000-8000-000000000001"
+		started = `{"started_at":"2026-12-24T02:00:00Z"}`
+		stopped = `{"started_at":"2026-12-24T02:00:00Z","stop_requested_at":"2026-12-24T02:25:00Z"}`
+		idle    = `{"started_at":"2026-12-24T02:00:00Z","stop_requested_at":"2026-12-24T02:25:00Z","stopped_by":"idle"}`
+	)
+	launched := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name          string
+		launched      time.Time
+		requested, by string
+		want          string
+	}{
+		{"idle stop", launched, "2026-12-24T02:25:00Z", "idle", idle},
+		{"stop through The Lobby", launched, "2026-12-24T02:25:00Z", "lobby", strings.Replace(idle, "idle", "lobby", 1)},
+		{"stop as the host started", launched, "2026-12-24T02:00:00Z", "idle", strings.Replace(idle, "02:25", "02:00", 1)},
+		{"stop in another zone", launched, "2026-12-23T19:25:00-07:00", "idle", idle},
+		{"stop with a fraction", launched, "2026-12-24T02:25:00.9Z", "idle", idle},
+		{"start in another zone", launched.In(time.FixedZone("local", -7*3600)), "2026-12-24T02:25:00Z", "idle", idle},
+
+		{"no cause tag", launched, "2026-12-24T02:25:00Z", noTag, stopped},
+		{"empty cause", launched, "2026-12-24T02:25:00Z", "", stopped},
+		{"unknown cause", launched, "2026-12-24T02:25:00Z", "member@example.com", stopped},
+		{"cause in capitals", launched, "2026-12-24T02:25:00Z", "Idle", stopped},
+		{"cause with a space", launched, "2026-12-24T02:25:00Z", "lobby ", stopped},
+
+		{"no stop", launched, noTag, noTag, started},
+		{"cause without a stop", launched, noTag, "idle", started},
+		{"empty stop", launched, "", "idle", started},
+		{"malformed stop", launched, "not-a-time", "idle", started},
+		{"stop in Unix seconds", launched, "1798079100", "idle", started},
+		{"stop from an earlier run", launched, "2026-12-24T01:59:59Z", "idle", started},
+		{"stop earlier in the second the host started", launched.Add(500 * time.Millisecond), "2026-12-24T02:00:00Z", "idle", started},
+
+		{"no start time", time.Time{}, "2026-12-24T02:25:00Z", "idle", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newAWSHost(t)
+			f.state, f.launched = "stopped", test.launched
+			f.tags["foundry:stop-command"] = command
+			for key, value := range map[string]string{"foundry:stop-requested": test.requested, "foundry:stop-by": test.by} {
+				if value != noTag {
+					f.tags[key] = value
+				}
+			}
+			admin, player := f.ask("/admin/server"), f.ask("/server")
+			if got := string(admin["last_run"]); got != test.want {
+				t.Errorf("last_run %s, want %s", got, test.want)
+			}
+			delete(admin, "last_run")
+			if !reflect.DeepEqual(admin, player) {
+				t.Errorf("beside last_run the admin answer is %s, want the player's %s", admin, player)
+			}
+			local := do(f.handler.Router(), http.MethodGet, "/server")
+			if local.Code != http.StatusOK || strings.Contains(local.Body.String(), "last_run") {
+				t.Errorf("the local port answered %d %s", local.Code, local.Body)
+			}
+			for _, private := range []string{"last_run", "stopped_by", "stop_requested_at", "2026-12-24T02:25", command, "member@example.com"} {
+				if strings.Contains(f.logs.String(), private) {
+					t.Errorf("a read logged %q: %s", private, &f.logs)
+				}
+			}
+		})
+	}
+
+	f := newAWSHost(t)
+	f.state, f.tags = "stopped", map[string]string{"foundry:stop-requested": "2026-12-24T02:25:00Z", "foundry:stop-by": "idle"}
+	if got := string(f.ask("/admin/server")["last_run"]); got != idle {
+		t.Errorf("without a command: last_run %s, want %s", got, idle)
+	}
+}
+
+func TestLastRunIsOnlyForAStoppedHost(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*awsHost)
+		state  string
+	}{
+		{"stopped", func(f *awsHost) { f.state = "stopped" }, Stopped},
+		{"pending", func(f *awsHost) { f.state = "pending" }, Starting},
+		{"ready", func(f *awsHost) { f.stop = ssmtypes.CommandInvocationStatusFailed }, Ready},
+		{"stop under way", func(f *awsHost) { f.stop = ssmtypes.CommandInvocationStatusInProgress }, Stopping},
+		{"powering off", func(f *awsHost) { f.stop = ssmtypes.CommandInvocationStatusSuccess }, Stopping},
+		{"unresponsive", func(f *awsHost) { f.stop, f.page = ssmtypes.CommandInvocationStatusFailed, foundryDown }, Unresponsive},
+		{"stop unreadable", func(f *awsHost) { f.stop = "Unheard-of" }, Unknown},
+		{"stopping", func(f *awsHost) { f.state = "stopping" }, Stopping},
+		{"shutting down", func(f *awsHost) { f.state = "shutting-down" }, Stopping},
+		{"host unreadable", func(f *awsHost) { f.describeErr = &smithy.GenericAPIError{Code: "UnauthorizedOperation"} }, Unknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newAWSHost(t)
+			f.clock = f.clock.Add(10 * time.Minute)
+			f.recordStop(ssmtypes.CommandInvocationStatusInProgress)
+			f.tags["foundry:stop-by"] = "idle"
+			test.change(f)
+			for _, path := range []string{"/admin/server", "/server"} {
+				got := f.ask(path)
+				_, answered := got["last_run"]
+				if want := path == "/admin/server" && test.state == Stopped; string(got["state"]) != strconv.Quote(test.state) || answered != want {
+					t.Errorf("%s: state %s, last_run %s", path, got["state"], got["last_run"])
+				}
+			}
+		})
+	}
+	for _, state := range []string{"terminated", "not_found"} {
+		r := report(state, "not_checked", "not_checked", hourAgo)
+		r.Host.StopRequested, r.Host.StopBy = recently.Format(time.RFC3339), "idle"
+		h, _ := changeServer(fixed(r), &changer{})
+		response, err := lambdaurl.Wrap(h)(t.Context(), statusRequest("/admin/server", siteSession+"site"))
+		if err != nil || response.StatusCode != http.StatusNotFound || response.Body != "{\"code\":\"no_server\"}\n" {
+			t.Errorf("%s: %v %+v", state, err, response)
+		}
 	}
 }
 

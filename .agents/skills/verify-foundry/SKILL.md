@@ -135,12 +135,12 @@ Check an end state with `expect`. It exits 0 only when every part holds, and 1 o
 ```sh
 control-foundry expect --label "stop-sent after" --state stopping --checks stop=in_progress \
   --calls SendCommand=1,CreateTags=1,StopInstances=0 --world stop-command=InProgress \
-  --tagged foundry:stop-command,foundry:stop-requested --log stop:outcome=sent
+  --tagged foundry:stop-command,foundry:stop-requested,foundry:stop-by --log stop:outcome=sent
 ```
 
 - `--state`, `--checks`, `--status`, `--code`: what `GET /server` answers now. `--via lambda` reads through Lambda instead of the local port.
 - `--calls`: how often the controllers called an AWS operation since the last `world reset`, or `none` for no AWS call at all.
-- `--world`, `--tagged`: what the stand-in EC2, Systems Manager and S3 hold now. `--world idle-since=set` and `idle-since=none` say whether the idle timer runs. `--world party=test-world/test-1,small-copies=1` says which export is current and how many small copies are kept.
+- `--world`, `--tagged`: what the stand-in EC2, Systems Manager and S3 hold now. `--world idle-since=set` and `idle-since=none` say whether the idle timer runs. Check the sender with `--world stop-by=lobby` or `stop-by=idle`. Use `empty` for a cleared tag, `none` for a missing tag and `unknown` for any other value. `--world party=test-world/test-1,small-copies=1` says which export is current and how many small copies are kept.
 - `--log MSG:KEY=VALUE,...`: a controller log line since the last `world reset`. `--never-logged TEXT`: text that must not be in the logs since then.
 
 `--calls`, `--log` and `--never-logged` count what your `request`, `invoke` and `idle-check` commands caused. They leave out the reads control-foundry makes for itself: doctor's, and the `GET /server` behind `--state`, `--checks`, `--status` and `--code`. So a check can't pass on its own read.

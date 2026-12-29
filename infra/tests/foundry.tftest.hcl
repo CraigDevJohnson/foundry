@@ -865,12 +865,13 @@ run "controller_role_is_least_privilege" {
   assert {
     condition = alltrue([
       for d in data.aws_iam_policy_document.controller : (
+        one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).effect != "Deny" &&
         one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).actions == toset(["ec2:CreateTags"]) &&
         one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).resources == toset(["arn:aws:ec2:us-west-2:793680745829:instance/i-0123456789abcdef0"]) &&
         length(one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).condition) == 2 &&
         anytrue([
           for c in one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).condition :
-          c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested", "foundry:idle-since"])
+          c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested", "foundry:stop-by", "foundry:idle-since"])
         ]) &&
         anytrue([
           for c in one([for s in d.statement : s if s.sid == "RecordStopOnHost"]).condition :
@@ -878,7 +879,7 @@ run "controller_role_is_least_privilege" {
         ])
       )
     ])
-    error_message = "The controller may tag only the Foundry host, and only with the two stop tags and the idle timer."
+    error_message = "The controller may tag only the Foundry host, and only with the three stop tags and the idle timer."
   }
 
   assert {
@@ -1215,7 +1216,7 @@ run "a_plan_never_removes_the_tags_written_at_run_time" {
   assert {
     condition = (
       strcontains(file("providers.tf"), "keys = concat(local.controller_tag_keys, local.sampler_tag_keys)") &&
-      contains(local.controller_tag_keys, "foundry:idle-since") &&
+      toset(local.controller_tag_keys) == toset(["foundry:stop-command", "foundry:stop-requested", "foundry:stop-by", "foundry:idle-since"]) &&
       toset(local.sampler_tag_keys) == toset(["foundry:users", "foundry:world"])
     )
     error_message = "The provider must ignore every tag the controller and the host's sampler write on the host."

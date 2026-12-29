@@ -129,7 +129,7 @@ reasons.
 
 ## `GET /admin/server`
 
-This route answers like `GET /server` with two more optional fields.
+This route answers like `GET /server` with three more optional fields.
 
 On a `ready` host, `checks.users` is the number of users connected to the
 active world, including the GM. For example, `"users": 0` means the host
@@ -170,6 +170,41 @@ every five minutes, so the time appears up to five minutes after the last user
 left, and the stop follows it by up to five minutes. A time in the past means
 the next check sends the stop if it still finds the host idle.
 
+Only this route returns `last_run`. EC2 must report the host as `stopped` and
+supply a `LaunchTime`. Both times are UTC in RFC 3339 with whole seconds.
+
+```json
+{
+  "state": "stopped",
+  "join_url": "https://foundry.craigdevjohnson.com/join",
+  "last_run": {
+    "started_at": "2026-10-13T18:00:00Z",
+    "stop_requested_at": "2026-10-13T22:41:00Z",
+    "stopped_by": "idle"
+  },
+  "checked_at": "2026-10-14T09:00:05Z",
+  "checks": {
+    "host": "stopped",
+    "agent": "not_checked",
+    "foundry": "not_checked",
+    "stop": "not_checked"
+  }
+}
+```
+
+- `started_at` is EC2's `LaunchTime` for this run.
+- `stop_requested_at` comes from `foundry:stop-requested`. The tag must hold a
+  valid time at or after `started_at`.
+- `stopped_by` comes from `foundry:stop-by` and requires `stop_requested_at`.
+  The only values are `idle` for the idle check and `lobby` for a
+  [stop](#post-serverstop) signed by this environment's site role. A missing,
+  empty or unrecognized tag leaves this field out. No field names a Member.
+
+The time records a stop request. Shutdown can still fail. Host control,
+`task host:stop` and the EC2 console leave the tags alone. After one of those
+stops, `last_run` shows only the start unless the controller recorded a stop
+request earlier in the same run.
+
 Only the configured site's IAM role session can read this route. The
 controller checks the Function URL's verified caller before observing the
 host. Other callers that reach the handler, including the local listener,
@@ -177,9 +212,9 @@ get `404` with `{"code":"not_found"}`. Request headers cannot grant access.
 
 The Lobby checks the Member's `foundry-admin` grant before calling this
 route. The status card uses `GET /admin/server` for admins and
-`GET /server` for other players. Player and change responses omit both
-`checks.users` and `idle_stop_at`. The controller keeps the count and both
-world fields out of its logs.
+`GET /server` for other players. Player and change responses omit
+`checks.users`, `idle_stop_at` and `last_run`. The controller keeps the count,
+both world fields and `last_run` out of its logs.
 
 The [host sampler](operations.md#connected-users) checks for a non-negative
 JSON integer up to `9007199254740991`, the largest safe integer in JavaScript.
@@ -332,12 +367,14 @@ are ignored. Anything else answers `400` with
   when the `foundry-stop` command was sent. It shuts Foundry down as
   `task host:stop` does, then powers the host off a minute later; EC2 stops
   it. Right after sending it, the controller records it on the host's tags,
-  `foundry:stop-command` and `foundry:stop-requested`, and the status follows
-  it from there: `stopping`, then `stopped`. If the shutdown fails, the host
-  stays on, `checks.stop` turns `failed` and the state follows the host
-  again. If the tags can't be written, the answer is still `202` and the log
-  says `sent_not_recorded`: the status can't show that stop until the host
-  powers off.
+  `foundry:stop-command`, `foundry:stop-requested` and `foundry:stop-by`, and
+  the status follows it until the host stops. One write sets all three
+  tags. `foundry:stop-by` is `lobby` when this environment's site
+  role signed the request, and empty for any other caller. If the shutdown
+  fails, the host stays on, `checks.stop` turns `failed` and the state follows
+  the host again. If the tags can't be written, the answer is still `202` and
+  the log says `sent_not_recorded`. The controller can't follow that stop or
+  include it in `last_run`.
 - `200` with the current status when there is nothing to stop: the host is
   already `stopped` or `stopping`, or a stop is under way. So a stop requested
   after another was sent answers this way and sends nothing. Two requests at
@@ -412,9 +449,9 @@ this start. The check ignores the tag's other forms.
 `send_stop` first writes the timer again with the time of this check, and sends
 nothing if that write fails. A stop that fails in any way, even one that was
 sent and never recorded, is therefore tried again only after another 60
-minutes. It then sends `foundry-stop` and records it exactly as
-`POST /server/stop` does, so the status shows `stopping` and then `stopped`. Its Systems Manager
-comment says the idle check sent it.
+minutes. It then sends `foundry-stop` and records it as `POST /server/stop`
+does, with `idle` in `foundry:stop-by`. The status shows `stopping` and then
+`stopped`. The command's Systems Manager comment says the idle check sent it.
 
 ## Who asked
 
@@ -557,9 +594,9 @@ locally.
 The runtime needs `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation`
 and `ssm:GetCommandInvocation` to observe, `ec2:StartInstances` on the host to
 start it, `ssm:SendCommand` on the host and the `foundry-stop` document and
-`ec2:CreateTags` on the host for its two stop tags to stop it and for the
-`foundry:idle-since` timer, and its own log group. It can't call `ec2:StopInstances` or send any other
-command.
+`ec2:CreateTags` on the host for `foundry:stop-command`, `foundry:stop-requested`,
+`foundry:stop-by` and `foundry:idle-since`. It writes to its own log group.
+It can't call `ec2:StopInstances` or send any other command.
 
 Party reads need `s3:ListBucket` with a prefix under `exports/` and
 `s3:GetObject` there. The only write is `s3:PutObject` under
