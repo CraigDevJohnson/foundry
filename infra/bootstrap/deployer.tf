@@ -134,7 +134,7 @@ locals {
 
   # The controller keeps the latest stop and the idle timer on the host under
   # these tags (controller.tf).
-  controller_tag_keys = ["foundry:stop-command", "foundry:stop-requested", "foundry:idle-since"]
+  controller_tag_keys = ["foundry:stop-command", "foundry:stop-requested", "foundry:stop-by", "foundry:idle-since"]
 
   # The one controller that the idle check's schedule may invoke
   # (controller.tf, ADR 0009).

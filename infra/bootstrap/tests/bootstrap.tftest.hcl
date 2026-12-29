@@ -509,14 +509,18 @@ run "boundary_keeps_roles_to_foundry" {
   }
 
   assert {
-    condition = alltrue([
-      for s in data.aws_iam_policy_document.boundary.statement :
-      !contains(tolist(s.actions), "ec2:CreateTags") || s.resources == toset(["arn:aws:ec2:us-west-2::snapshot/*"]) || anytrue([
-        for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" &&
-        toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested", "foundry:idle-since"])
-      ])
-    ])
-    error_message = "Instance tagging is limited to the controller's two stop tags and its idle timer."
+    condition = one([
+      for s in data.aws_iam_policy_document.boundary.statement : (
+        s.effect != "Deny" && s.actions == toset(["ec2:CreateTags"]) &&
+        s.resources == toset(["arn:aws:ec2:us-west-2:793680745829:instance/*"]) &&
+        anytrue([for c in s.condition : c.test == "Null" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["false"])]) &&
+        anytrue([
+          for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" &&
+          toset(c.values) == toset(["foundry:stop-command", "foundry:stop-requested", "foundry:stop-by", "foundry:idle-since"])
+        ])
+      ) if contains(s.actions, "ec2:CreateTags") && s.resources != toset(["arn:aws:ec2:us-west-2::snapshot/*"])
+    ]) == true
+    error_message = "The boundary must allow instance tagging for exactly the three stop tags and the idle timer."
   }
 }
 
