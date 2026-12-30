@@ -163,11 +163,15 @@ type awsHost struct {
 	users    *uint64
 	lastBusy time.Time
 	// noWorld is whether that sample found Foundry with no world open.
-	noWorld bool
-	page    status.HTTPSObservation
-	stop    ssmtypes.CommandInvocationStatus
-	stops   []*ssm.SendCommandInput
-	started time.Time
+	noWorld   bool
+	page      status.HTTPSObservation
+	stop      ssmtypes.CommandInvocationStatus
+	stops     []*ssm.SendCommandInput
+	started   time.Time
+	looks     int
+	lookTakes time.Duration
+	writes    []*ec2.CreateTagsInput
+	attempts  readAttempts
 
 	describeErr, sendErr, tagErr error
 
@@ -195,7 +199,16 @@ func newAWSHost(t *testing.T) *awsHost {
 	return f
 }
 
-func (f *awsHost) DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+type readAttempts struct{ host, agent, stop int }
+
+func (f *awsHost) DescribeInstances(_ context.Context, _ *ec2.DescribeInstancesInput, options ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+	f.looks++
+	opts := ec2.Options{RetryMaxAttempts: 2}
+	for _, option := range options {
+		option(&opts)
+	}
+	f.attempts.host = opts.RetryMaxAttempts
+	defer func() { f.clock = f.clock.Add(f.lookTakes) }()
 	if f.describeErr != nil {
 		return nil, f.describeErr
 	}
@@ -226,6 +239,7 @@ func (f *awsHost) StartInstances(context.Context, *ec2.StartInstancesInput, ...f
 }
 
 func (f *awsHost) CreateTags(_ context.Context, in *ec2.CreateTagsInput, _ ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error) {
+	f.writes = append(f.writes, in)
 	if f.tagErr != nil {
 		return nil, f.tagErr
 	}
@@ -235,7 +249,16 @@ func (f *awsHost) CreateTags(_ context.Context, in *ec2.CreateTagsInput, _ ...fu
 	return &ec2.CreateTagsOutput{}, nil
 }
 
-func (f *awsHost) DescribeInstanceInformation(context.Context, *ssm.DescribeInstanceInformationInput, ...func(*ssm.Options)) (*ssm.DescribeInstanceInformationOutput, error) {
+func ssmAttempts(options []func(*ssm.Options)) int {
+	opts := ssm.Options{RetryMaxAttempts: 2}
+	for _, option := range options {
+		option(&opts)
+	}
+	return opts.RetryMaxAttempts
+}
+
+func (f *awsHost) DescribeInstanceInformation(_ context.Context, _ *ssm.DescribeInstanceInformationInput, options ...func(*ssm.Options)) (*ssm.DescribeInstanceInformationOutput, error) {
+	f.attempts.agent = ssmAttempts(options)
 	return &ssm.DescribeInstanceInformationOutput{}, nil
 }
 
@@ -252,7 +275,8 @@ func (f *awsHost) stopID() string {
 	return fmt.Sprintf("0b1c2d3e-0000-4000-8000-%012d", len(f.stops))
 }
 
-func (f *awsHost) GetCommandInvocation(_ context.Context, in *ssm.GetCommandInvocationInput, _ ...func(*ssm.Options)) (*ssm.GetCommandInvocationOutput, error) {
+func (f *awsHost) GetCommandInvocation(_ context.Context, in *ssm.GetCommandInvocationInput, options ...func(*ssm.Options)) (*ssm.GetCommandInvocationOutput, error) {
+	f.attempts.stop = ssmAttempts(options)
 	return &ssm.GetCommandInvocationOutput{CommandId: in.CommandId, InstanceId: in.InstanceId, DocumentName: aws.String("foundry-stop"), Status: f.stop}, nil
 }
 
@@ -780,7 +804,7 @@ func (f *awsHost) recordStop(state ssmtypes.CommandInvocationStatus) {
 }
 
 // The answers to a start and a stop never carry the time either.
-func TestChangesNeverAnswerIdleStopAt(t *testing.T) {
+func TestStartAndStopNeverAnswerIdleStopAt(t *testing.T) {
 	f := newAWSHost(t)
 	f.check(0)
 	for _, change := range []struct{ path, body string }{{"/server/start", ""}, {"/server/stop", confirmation}} {

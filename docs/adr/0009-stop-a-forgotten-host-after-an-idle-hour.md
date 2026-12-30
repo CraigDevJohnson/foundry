@@ -48,7 +48,8 @@ record on the host's tags, and the same `stop` log line, with the caller
 `idle-stop`. If Foundry doesn't shut down cleanly, the host stays on.
 
 `GET /admin/server` gives the time as `idle_stop_at`, so Foundry Admin can say
-when. No other answer carries it.
+when. [ADR 0012](0012-keep-the-host-on-for-an-hour-from-the-press.md) adds
+`POST /server/keep-on`, which restarts the hour and returns the new time.
 
 No world open counts as idle: Craig chose the same 60 minutes for it. The
 join page can't show it. On the live host that page answered 200 with no world

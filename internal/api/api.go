@@ -1,7 +1,8 @@
 // Package api is the controller's HTTP interface. Only The Lobby's site calls
 // it, with requests signed for the function's AWS_IAM Function URL (the-lobby
 // ADR 0006, ADR 0005 here). It reports the host's status, starts and stops the
-// host on request (ADR 0006 here), and serves the last party the host exported.
+// host on request (ADR 0006 here), puts off its idle stop (ADR 0012 here), and
+// serves the last party the host exported.
 // docs/status-api.md is the contract.
 // It also holds the idle check (idle.go), which EventBridge runs and no route
 // reaches (ADR 0009 here).
@@ -31,7 +32,7 @@ const (
 	// ObserveTimeout bounds one status observation. The site's client
 	// gives up at 7 seconds and its router at 8.
 	ObserveTimeout = 6 * time.Second
-	// ChangeTimeout bounds a whole start or stop: the observation, then the
+	// ChangeTimeout bounds a whole change: the observation, then the
 	// one EC2 or Systems Manager call, and for a start EC2 refused a second
 	// look at the host, inside the site's 7 seconds. A sent stop's record has
 	// control.RecordTimeout beyond it.
@@ -64,17 +65,19 @@ const (
 // Observer takes one observation of the host, as status.Service does.
 type Observer interface {
 	Observe(context.Context) status.Report
+	ObserveWithoutRetry(context.Context) status.Report
 }
 
-// Changer starts the host, sends it the stop or writes its idle timer, as
-// control.Service does.
+// Changer controls the host. KeepOn makes a single attempt to restart the
+// timer. The scheduled check uses RecordIdleSince with the usual retry policy.
 type Changer interface {
 	Start(context.Context) (string, error)
 	Stop(ctx context.Context, comment string, by status.StopOrigin) (string, error)
 	RecordIdleSince(context.Context, time.Time) error
+	KeepOn(context.Context, time.Time) error
 }
 
-// Handler serves status, start, stop, parties and health checks.
+// Handler serves status, start, stop, keep-on, parties and health checks.
 // Status, Change and Log are required.
 type Handler struct {
 	Status Observer
@@ -84,8 +87,8 @@ type Handler struct {
 	// JoinURL is the join page players open, the configured FOUNDRY_HTTPS_URL.
 	JoinURL string
 	// SiteSession is the start of the site role's session ARN, from
-	// SiteSession. Only this site may read admin status and parties, or name
-	// the Member who asked for a change. Empty trusts no site.
+	// SiteSession. Only this site may read admin status and parties, keep the
+	// host on, or name the Member who asked for a change. Empty trusts no site.
 	SiteSession string
 	// FunctionName identifies the Lambda that handled a change. Empty for local HTTP.
 	FunctionName string
@@ -113,6 +116,7 @@ func (h *Handler) Router() http.Handler {
 		{http.MethodGet, "/parties/{world}/{export}/portraits/{id}", h.partyRead(h.portrait)},
 		{http.MethodPost, "/server/start", h.start},
 		{http.MethodPost, "/server/stop", h.stop},
+		{http.MethodPost, "/server/keep-on", h.keepOn},
 		{http.MethodGet, "/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }},
 	}
 	mux := http.NewServeMux()
@@ -155,11 +159,9 @@ func (h *Handler) cleanOnly(next http.Handler) http.Handler {
 }
 
 type serverStatus struct {
-	State     string `json:"state"`
-	JoinURL   string `json:"join_url"`
-	StartedAt string `json:"started_at,omitempty"`
-	// IdleStopAt tells a reader that nobody is connected, so only the admin
-	// route sets it.
+	State      string   `json:"state"`
+	JoinURL    string   `json:"join_url"`
+	StartedAt  string   `json:"started_at,omitempty"`
 	IdleStopAt string   `json:"idle_stop_at,omitempty"`
 	LastRun    *lastRun `json:"last_run,omitempty"`
 	CheckedAt  string   `json:"checked_at"`
@@ -172,8 +174,6 @@ type lastRun struct {
 	StoppedBy       status.StopOrigin `json:"stopped_by,omitempty"`
 }
 
-// Only a status read of a ready host sets World or NoWorld. Only the admin
-// route sets Users.
 type checks struct {
 	Host    string  `json:"host"`
 	Agent   string  `json:"agent"`
@@ -218,22 +218,27 @@ func (h *Handler) readStatus(w http.ResponseWriter, r *http.Request, admin bool)
 	}
 	state := State(report)
 	h.logReport(r.Context(), report, state)
-	answer := h.answer(report, state)
-	if state == Ready {
-		answer.Checks.World = report.Host.World
-		// A fresh positive count wins over a conflicting sample, as in classifyIdle.
-		answer.Checks.NoWorld = report.Host.NoWorld && (report.Host.Users == nil || *report.Host.Users == 0)
-	}
+	answer := h.statusAnswer(report, state, admin)
 	if admin {
-		if state == Ready {
-			answer.Checks.Users = report.Host.Users
-		}
 		if at, ok := idleStopAt(report); ok {
 			answer.IdleStopAt = at.Format(time.RFC3339)
 		}
 		answer.LastRun = lastRunOf(report.Host)
 	}
 	writeJSON(w, http.StatusOK, answer)
+}
+
+func (h *Handler) statusAnswer(report status.Report, state string, admin bool) serverStatus {
+	answer := h.answer(report, state)
+	if state == Ready {
+		answer.Checks.World = report.Host.World
+		// A fresh positive count wins over a conflicting sample, as in classifyIdle.
+		answer.Checks.NoWorld = report.Host.NoWorld && (report.Host.Users == nil || *report.Host.Users == 0)
+		if admin {
+			answer.Checks.Users = report.Host.Users
+		}
+	}
+	return answer
 }
 
 func lastRunOf(host status.HostObservation) *lastRun {
@@ -326,10 +331,10 @@ func stopUnderWay(report status.Report) bool {
 
 // observeForChange observes the host with the observation's share of a
 // change's time.
-func (h *Handler) observeForChange(ctx context.Context) status.Report {
+func observeForChange(ctx context.Context, observe func(context.Context) status.Report) status.Report {
 	ctx, cancel := context.WithTimeout(ctx, changeObserveTimeout)
 	defer cancel()
-	return h.Status.Observe(ctx)
+	return observe(ctx)
 }
 
 // POST /server/start: starts a stopped host. A host already starting or
@@ -339,7 +344,7 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), ChangeTimeout)
 	defer cancel()
 	who := h.whoAsked(r)
-	report := h.observeForChange(ctx)
+	report := observeForChange(ctx, h.Status.Observe)
 	state := State(report)
 	switch {
 	case noServer(report):
@@ -412,7 +417,7 @@ func (h *Handler) stop(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), ChangeTimeout)
 	defer cancel()
-	report := h.observeForChange(ctx)
+	report := observeForChange(ctx, h.Status.Observe)
 	state := State(report)
 	switch {
 	case noServer(report):
@@ -553,15 +558,13 @@ func SiteSession(roleARN string) (string, error) {
 	return "arn:aws:sts::" + match[1] + ":assumed-role/" + match[2] + "/", nil
 }
 
-// logChange writes one line per start or stop: what happened, who asked and
-// what the host looked like, so the operator can follow every change.
 func (h *Handler) logChange(ctx context.Context, level slog.Level, action, outcome string, who asker, report status.Report, extra ...any) {
 	attributes := []any{
 		"host", report.Host.State, "host_reason", report.Host.Reason,
 		"stop", report.Stop.State, "stop_reason", report.Stop.Reason,
 	}
 	if outcome == "failed" || outcome == "sent_not_recorded" {
-		// Separate dimension sets let one alarm per function count both actions.
+		// Separate dimension sets let one alarm per function count every action.
 		attributes = append(attributes, "Action", action)
 		attributes = append(attributes, h.countOne("ChangeFailed", []string{"Action"}, []string{"FunctionName"})...)
 	}

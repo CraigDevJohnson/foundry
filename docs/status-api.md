@@ -3,6 +3,7 @@
 This is the controller's HTTP interface for The Lobby's Foundry Cabinet.
 It reports the host's status and starts and stops the host
 ([ADR 0006](adr/0006-the-lobby-starts-and-stops-the-host.md)).
+It can [keep an idle host on](#post-serverkeep-on) for another hour.
 It also serves [party exports](#party-reads) while the host is off.
 The same function runs the scheduled [idle check](#the-idle-check), which has
 no route here.
@@ -25,12 +26,11 @@ that environment's site role, `site-<env>-server`. The site signs each request
 an unsigned request gets `403` from AWS and never reaches the controller.
 
 The Lobby signs Members in and checks [their grants](../CONTEXT.md#operator)
-before calling the controller. The status card on `/foundry` offers
-start and stop only to Members with `foundry-admin`.
-The controller does not check Member grants.
+before calling the controller. Only Members with `foundry-admin` may start,
+stop or keep the host on. The controller does not check Member grants.
 
 The site names the Member in the `X-Lobby-Member` header. Reads ignore it
-and never log it. Start and stop log it as who asked, but only when the
+and never log it. Start, stop and keep-on log it as who asked, but only when the
 request was signed by this environment's site role (see [Who asked](#who-asked)).
 
 The controller ignores query strings, every other header and every request
@@ -138,8 +138,9 @@ and discard any previous value. A caller must never use the count to decide
 whether to stop: a Member's stop needs the Member's confirmation.
 
 `idle_stop_at` is when the [idle check](#the-idle-check) will stop the host if
-nobody joins. It is 60 minutes after the host went idle, or after somebody was
-last connected if that is later:
+nobody joins. The hour counts from the latest of the timer, a stop request
+in this run and the last time somebody was connected. A successful
+[`POST /server/keep-on`](#post-serverkeep-on) restarts the timer.
 
 ```json
 {
@@ -168,7 +169,8 @@ join page answers 200 with no fresh count and no fresh sample of no open world,
 or the recorded stop can't be read. The checks run
 every five minutes, so the time appears up to five minutes after the last user
 left, and the stop follows it by up to five minutes. A time in the past means
-the next check sends the stop if it still finds the host idle.
+the next check sends the stop if it still finds the host idle. Until that check
+runs, a [keep-on](#post-serverkeep-on) still puts the stop off.
 
 Only this route returns `last_run`. EC2 must report the host as `stopped` and
 supply a `LaunchTime`. Both times are UTC in RFC 3339 with whole seconds.
@@ -212,9 +214,10 @@ get `404` with `{"code":"not_found"}`. Request headers cannot grant access.
 
 The Lobby checks the Member's `foundry-admin` grant before calling this
 route. The status card uses `GET /admin/server` for admins and
-`GET /server` for other players. Player and change responses omit
-`checks.users`, `idle_stop_at` and `last_run`. The controller keeps the count,
-both world fields and `last_run` out of its logs.
+`GET /server` for other players. Player, start and stop responses omit
+`checks.users`, `idle_stop_at` and `last_run`. The deadline alone would reveal
+that nobody is connected. The controller keeps the count, both world fields
+and `last_run` out of its logs.
 
 The [host sampler](operations.md#connected-users) checks for a non-negative
 JSON integer up to `9007199254740991`, the largest safe integer in JavaScript.
@@ -409,6 +412,37 @@ Manager's user guide adds the 5 minutes to that. So a stop the agent misses
 ends, at the latest, about 6 minutes after it was sent, as `failed`, and
 `checks.stop` is `in_progress`, so the host shows `stopping`, until then.
 
+## `POST /server/keep-on`
+
+Puts off the [idle stop](#the-idle-check). The 60 minutes start again from this
+request ([ADR 0012](adr/0012-keep-the-host-on-for-an-hour-from-the-press.md)).
+The body is ignored. As on [`GET /admin/server`](#get-adminserver), only the
+configured site's IAM role session can use this route. Other callers that reach
+the handler, including the local listener, get `404` with
+`{"code":"not_found"}` before the host is observed.
+
+The controller observes the host once. If `GET /admin/server` would return
+`idle_stop_at` for that observation, the controller writes the request time
+to `foundry:idle-since`. A deadline in the past still qualifies. The controller
+makes one attempt per AWS call, including the reads.
+
+- `200` with the status in the shape of `GET /admin/server`, when the tag was
+  written. `idle_stop_at` is 60 minutes after the request. Another request
+  gives another 60 minutes from its own time. There is no cap.
+- `409` with `{"code": "not_idle"}` when there is no idle stop to put off. The
+  host is not `running`, a stop is under way, somebody is connected, no timer
+  runs yet, or the observation can't tell whether anyone is connected. Nothing
+  is written.
+- `404` with `{"code": "no_server"}` as for `GET /server`.
+- `503` with `{"code": "status_unknown"}` when the controller can't read the
+  host or the recorded stop. Nothing is written.
+- `503` with `{"code": "keep_on_failed"}` when EC2 refuses the tag or its
+  answer doesn't arrive in time. After a timeout, read `GET /admin/server`
+  to check whether the timer changed.
+
+If an idle check had already decided to stop the host when the request
+arrived, it still sends the stop, even after a `200` response.
+
 ## The idle check
 
 Nobody asks for this one. The EventBridge rule `foundry-idle-stop` invokes the
@@ -430,7 +464,8 @@ The check observes the host once, as a stop does, and does at most one thing:
 The timer is the host's `foundry:idle-since` tag, in RFC 3339 UTC. An empty
 value means no timer. A time from before EC2's `LaunchTime` doesn't count. When
 the stop recorded on the host is from this start and later than the timer, the
-60 minutes count from that stop.
+60 minutes count from that stop. [`POST /server/keep-on`](#post-serverkeep-on)
+sets the same timer to the request time.
 
 The 60 minutes also count from the last time the host saw somebody connected,
 when that is later than both. So a visit between two checks, or play while the
@@ -455,8 +490,8 @@ does, with `idle` in `foundry:stop-by`. The status shows `stopping` and then
 
 ## Who asked
 
-Each start and stop writes a `start` or `stop` log line with what happened
-(`outcome`) and who asked. `caller` is the identity AWS verified for the
+Each start, stop and keep-on writes a `start`, `stop` or `keep_on` log line with
+what happened (`outcome`) and who asked. `caller` is the identity AWS verified for the
 request's signature, from the Function URL's request context: for the site,
 `arn:aws:sts::<account>:assumed-role/site-<env>-server/<session>`; for an
 operator calling with the admin profile, their own role session. When the
@@ -466,7 +501,8 @@ a plain email address. Any other caller's `X-Lobby-Member` is ignored. On a
 developer's computer there is no request context, and `caller` is `local`. A
 stop the [idle check](#the-idle-check) sent has the caller `idle-stop`. A
 stop refused for its missing confirmation is logged too, with the outcome
-`confirmation_required`.
+`confirmation_required`. A keep-on from any caller but the site's role session
+writes no `keep_on` line.
 
 ## Other routes
 
@@ -475,7 +511,8 @@ stop refused for its missing confirmation is logged too, with the outcome
 - An unknown path answers `404` with `{"code": "not_found"}`.
 - A known path asked with another method answers `405` with
   `{"code": "method_not_allowed"}` and an `Allow` header: `GET, HEAD` for
-  `/server`, `/admin/server`, the party routes and `/healthz`, `POST` for `/server/start` and `/server/stop`.
+  `/server`, `/admin/server`, the party routes and `/healthz`, `POST` for
+  `/server/start`, `/server/stop` and `/server/keep-on`.
   `HEAD` is answered like `GET`, without the body.
 
 Every answer carries `Cache-Control: no-store`, and every JSON body
@@ -503,8 +540,8 @@ Every answer carries `Cache-Control: no-store`, and every JSON body
 They are taken during one request, not as an atomic snapshot. The whole
 observation is bounded at 6 seconds, because the site's client gives up at 7
 and its router at 8; each provider call and the probe keep their own 3-second
-limit. A start or a stop gets 6 seconds in all: at most 4 for the observation,
-and the rest for the one EC2 or Systems Manager call. A stop that was sent is
+limit. A change gets 6 seconds in all, with at most 4 for the observation.
+The call to write the idle timer gets up to 2 seconds. A stop that was sent is
 then recorded on the host's tags with 2 seconds of its own, even when those 6
 are spent, because only a recorded stop can be followed. A start EC2 refused
 for the host's state looks at the host again with `DescribeInstances` inside
@@ -531,7 +568,9 @@ asked](#who-asked)) with its outcome (`started`, `started_elsewhere`, `sent`,
 `no_server`, `status_unknown` or `failed`, with the error), the host and stop
 checks with their reasons, EC2's state after a start and the stop's command
 ID. A `refused_stopping` start whose second look at the host failed is a
-warning and says why. Reasons are fixed categories: `observed`, `no_record`,
+warning and says why. Each keep-on writes a `keep_on` line in the same form. Its
+outcome is `kept_on`, `refused_not_idle`, `no_server`, `status_unknown` or
+`failed`, with the error. Reasons are fixed categories: `observed`, `no_record`,
 `unexpected_record`, `unexpected_state`, `access_denied`, `timeout`,
 `canceled`, `provider_error`, `unexpected_status`, `response_too_large`,
 `tls_error`, `network_error`, `response_error`, `host_not_running`,
@@ -548,7 +587,8 @@ refusal.
 
 Every request also writes a `request` line with the method, the route
 pattern (never the path), the status code and the time taken. No line carries
-a header or a body, and only a start or stop line carries the Member.
+a header or a body, and only a `start`, `stop` or `keep_on` line carries the
+Member.
 
 Party warnings use the message `party` and a fixed `outcome`.
 `invalid_export` means the footer or its layout failed validation.
@@ -556,11 +596,11 @@ Party warnings use the message `party` and a fixed `outcome`.
 `portrait_unusable` means it could not make a safe JPEG from the original.
 `portrait_not_kept` means the cache write failed.
 
-For a failed start or stop (`failed`) and a sent stop that the controller
+For a failed start, stop or keep-on (`failed`) and a sent stop that the controller
 could not record (`sent_not_recorded`), the same line includes one
 [embedded metric](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Specification.html).
 It counts one `ChangeFailed` in the `Foundry` namespace. CloudWatch groups
-the count separately by `Action` (`start` or `stop`) and by `FunctionName`
+the count separately by `Action` (`start`, `stop` or `keep_on`) and by `FunctionName`
 from Lambda's `AWS_LAMBDA_FUNCTION_NAME`. The [alarm](operations.md#alerts)
 uses the function count so a failure alerts only its own environment.
 Caller, Member and command ID stay out of the metric dimensions. Successes
@@ -580,7 +620,7 @@ The first three settings are required:
 | `FOUNDRY_AWS_REGION` | `us-west-2` |
 | `FOUNDRY_INSTANCE_ID` | The host's instance ID, from `aws_instance.host`, so a rebuild updates it |
 | `FOUNDRY_HTTPS_URL` | `https://foundry.craigdevjohnson.com/join` |
-| `FOUNDRY_SITE_ROLE_ARN` | `arn:aws:iam::<account>:role/site-<env>-server`, the environment's site role. If unset, admin and party reads are refused and the controller logs no Member. |
+| `FOUNDRY_SITE_ROLE_ARN` | `arn:aws:iam::<account>:role/site-<env>-server`, the environment's site role. If unset, admin reads, party reads and keep-on requests are refused and the controller logs no Member. |
 | `FOUNDRY_PARTY_BUCKET` | `foundry-party-<account-id>`, shared by both controllers. If unset, the party routes return `404 not_found`. |
 
 The URL must be exactly `https://host[:port]/join`, with no credentials, query
@@ -595,7 +635,9 @@ The runtime needs `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation`
 and `ssm:GetCommandInvocation` to observe, `ec2:StartInstances` on the host to
 start it, `ssm:SendCommand` on the host and the `foundry-stop` document and
 `ec2:CreateTags` on the host for `foundry:stop-command`, `foundry:stop-requested`,
-`foundry:stop-by` and `foundry:idle-since`. It writes to its own log group.
+`foundry:stop-by` and `foundry:idle-since`. The idle check and a keep-on both
+write the last one. Both controllers have these permissions, so either site can
+keep the one host on. The runtime writes to its own log group.
 It can't call `ec2:StopInstances` or send any other command.
 
 Party reads need `s3:ListBucket` with a prefix under `exports/` and
@@ -616,7 +658,8 @@ The three required settings default to `us-west-2`, the host found by its
 `Name=foundry` and `project=foundry` tags, and the join page; set any of them
 to override it. `POST /server/start` and `POST /server/stop` change the real
 host with your credentials, so they need an admin profile and Craig's approval
-like any other change; `workloads-readonly` is refused. `FOUNDRY_ADDR` changes the address,
+like any other change; `workloads-readonly` is refused. `POST /server/keep-on`
+answers `404` there, whatever the credentials. `FOUNDRY_ADDR` changes the address,
 which must be a loopback address such as `127.0.0.1:9000`: the server has no
 sign-in, so it refuses to start on an address another computer could reach.
 It answers only requests addressed to `localhost` or a loopback address

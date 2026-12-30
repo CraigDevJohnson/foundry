@@ -41,9 +41,15 @@ type changer struct {
 	deadlines     []time.Duration
 }
 
-// RecordIdleSince fails: only the idle check writes the timer.
 func (c *changer) RecordIdleSince(context.Context, time.Time) error {
-	return errors.New("a request wrote the idle timer")
+	return errors.New("unexpected scheduled timer write")
+}
+
+func (c *changer) KeepOn(ctx context.Context, _ time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record(ctx)
+	return nil
 }
 
 func (c *changer) Start(ctx context.Context) (string, error) {

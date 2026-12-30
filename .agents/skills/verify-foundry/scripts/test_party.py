@@ -6,6 +6,7 @@ Python 3.9 or newer and Go. From the repository root:
   python3 .agents/skills/verify-foundry/scripts/test_party.py -v
 """
 import base64
+import datetime
 import http.client
 import importlib.machinery
 import importlib.util
@@ -324,6 +325,25 @@ class PartyTest(unittest.TestCase):
         self.assertEqual(control.body_text(b'{"name":"\xc3\x89lan"}\n'), '{"name":"Élan"}\n')
         lines = control.exchange_lines('GET', '/parties', [], None, 200, [], 'x' * 9000)
         self.assertLess(len(lines[-1]), 4100)
+
+
+class IdleStopTest(unittest.TestCase):
+    def test_expect_idle_stop_at_wants_the_timer_and_the_request(self):
+        sent = datetime.datetime(2026, 12, 24, 5, 0, 0, 900000, tzinfo=datetime.timezone.utc)
+        ended = sent + datetime.timedelta(milliseconds=200)
+
+        def verdicts(wanted, stop_at, timer):
+            return [passed for _, passed, _ in control.idle_stop_results(wanted, stop_at, timer, sent, ended)]
+
+        self.assertEqual(verdicts('request', '2026-12-24T06:00:00Z', '2026-12-24T05:00:00Z'), [True, True])
+        self.assertEqual(verdicts('request', '2026-12-24T06:00:01Z', '2026-12-24T05:00:01Z'), [True, True])
+        self.assertEqual(verdicts('timer', '2026-12-24T05:40:00Z', '2026-12-24T04:40:00Z'), [True])
+        self.assertEqual(verdicts('request', '2026-12-24T05:40:00Z', '2026-12-24T04:40:00Z'), [True, False])
+        self.assertEqual(verdicts('request', '2026-12-24T06:00:02Z', '2026-12-24T05:00:02Z'), [True, False])
+        self.assertEqual(verdicts('request', '2026-12-24T05:40:00Z', '2026-12-24T05:00:00Z'), [False, True])
+        for stop_at, timer in ((None, '2026-12-24T05:00:00Z'), (None, None), (None, ''),
+                               ('2026-12-24T06:00:00Z', 'not-a-time')):
+            self.assertIn(False, verdicts('timer', stop_at, timer))
 
 
 if __name__ == '__main__':

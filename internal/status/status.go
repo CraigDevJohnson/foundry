@@ -49,8 +49,8 @@ const (
 	StopByOther StopOrigin = ""
 )
 
-// IdleSinceTag holds when the idle check (internal/api) first saw nobody using
-// the host, in RFC 3339, or nothing while no timer runs.
+// IdleSinceTag holds the start of the idle hour in RFC 3339, or nothing while
+// no timer runs.
 const IdleSinceTag = "foundry:idle-since"
 
 // invocationGrace is how long after a stop was sent Systems Manager may still
@@ -162,10 +162,30 @@ type Service struct {
 	Now func() time.Time
 }
 
+// ObserveWithoutRetry takes the same observation as Observe with one attempt
+// per AWS call.
+func (s *Service) ObserveWithoutRetry(ctx context.Context) Report {
+	return hostReads{
+		Service:    s,
+		ec2Options: []func(*ec2.Options){func(o *ec2.Options) { o.RetryMaxAttempts = 1 }},
+		ssmOptions: []func(*ssm.Options){func(o *ssm.Options) { o.RetryMaxAttempts = 1 }},
+	}.observe(ctx)
+}
+
 // Observe reads the host first. Only a running host has its agent, join page
 // and stops checked, independently of each other. Each call has
 // ProviderTimeout, shortened by any deadline on ctx.
 func (s *Service) Observe(ctx context.Context) Report {
+	return hostReads{Service: s}.observe(ctx)
+}
+
+type hostReads struct {
+	*Service
+	ec2Options []func(*ec2.Options)
+	ssmOptions []func(*ssm.Options)
+}
+
+func (s hostReads) observe(ctx context.Context) Report {
 	host, sample := s.host(ctx)
 	ssmObservation := SSMObservation{Observation: Observation{State: "not_checked", Reason: "host_not_running"}}
 	https := HTTPSObservation{Observation: Observation{State: "not_checked", Reason: "host_not_running"}}
@@ -276,10 +296,12 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
-func (s *Service) host(ctx context.Context) (HostObservation, samplerTags) {
+func (s hostReads) host(ctx context.Context) (HostObservation, samplerTags) {
 	ctx, cancel := context.WithTimeout(ctx, ProviderTimeout)
 	defer cancel()
-	output, err := s.EC2.DescribeInstances(ctx, &ec2.DescribeInstancesInput{InstanceIds: []string{s.Config.InstanceID}})
+	output, err := s.EC2.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
+		InstanceIds: []string{s.Config.InstanceID},
+	}, s.ec2Options...)
 	if err != nil {
 		var apiError smithy.APIError
 		if errors.As(err, &apiError) && apiError.ErrorCode() == "InvalidInstanceID.NotFound" {
@@ -351,10 +373,12 @@ func hostObservation(state, reason string) HostObservation {
 	return HostObservation{Observation: Observation{State: state, Reason: reason}}
 }
 
-func (s *Service) agent(ctx context.Context) SSMObservation {
+func (s hostReads) agent(ctx context.Context) SSMObservation {
 	ctx, cancel := context.WithTimeout(ctx, ProviderTimeout)
 	defer cancel()
-	output, err := s.SSM.DescribeInstanceInformation(ctx, &ssm.DescribeInstanceInformationInput{Filters: []ssmtypes.InstanceInformationStringFilter{{Key: aws.String("InstanceIds"), Values: []string{s.Config.InstanceID}}}})
+	output, err := s.SSM.DescribeInstanceInformation(ctx, &ssm.DescribeInstanceInformationInput{
+		Filters: []ssmtypes.InstanceInformationStringFilter{{Key: aws.String("InstanceIds"), Values: []string{s.Config.InstanceID}}},
+	}, s.ssmOptions...)
 	if err != nil {
 		return SSMObservation{Observation: Observation{State: "unknown", Reason: providerReason(err)}}
 	}
@@ -388,7 +412,7 @@ func (s *Service) agent(ctx context.Context) SSMObservation {
 // can't be placed before or after it, so it isn't checked and nothing is
 // guessed. A stop whose record has expired is reported as none: it is long
 // over, whatever it did.
-func (s *Service) stop(ctx context.Context, host HostObservation) StopObservation {
+func (s hostReads) stop(ctx context.Context, host HostObservation) StopObservation {
 	if host.StopCommand == "" && host.StopRequested == "" {
 		return StopObservation{Observation: Observation{State: "none", Reason: "observed"}}
 	}
@@ -408,7 +432,7 @@ func (s *Service) stop(ctx context.Context, host HostObservation) StopObservatio
 	output, err := s.Commands.GetCommandInvocation(ctx, &ssm.GetCommandInvocationInput{
 		CommandId:  aws.String(host.StopCommand),
 		InstanceId: aws.String(s.Config.InstanceID),
-	})
+	}, s.ssmOptions...)
 	result := StopObservation{Observation: Observation{State: "unknown", Reason: "unexpected_state"}, RequestedAt: requested}
 	if err != nil {
 		var apiError smithy.APIError
