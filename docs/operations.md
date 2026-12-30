@@ -299,7 +299,7 @@ The alarms also report recovery. None stops the host; the
 | `foundry-snapshots-missing` | Check the [snapshot policy](#host) and the latest completed snapshots for **both** volume IDs. Look for a policy error or a missing `project=foundry` tag. |
 | `foundry-host-running-long` | Check the current host state and ask the GM whether anyone is playing or preparing. Only [stop the host](#start-and-stop) once nobody needs it. If nobody is connected, find out why the [idle stop](#idle-stop) didn't stop it. |
 | `foundry-idle-check-failed` | Two checks in a row failed, so a forgotten host won't stop. Read the `idle_check` lines in the prod [controller log](#the-lobbys-controller) and see [Idle stop](#idle-stop). |
-| `foundry-dev-controller-change-failed` or `foundry-prod-controller-change-failed` | Check the matching [controller log](#the-lobbys-controller) for the `start` or `stop` outcome. For `sent_not_recorded`, check the command ID before retrying. The stop was sent even though its tags were not saved. |
+| `foundry-dev-controller-change-failed` or `foundry-prod-controller-change-failed` | Check the matching [controller log](#the-lobbys-controller) for the `start`, `stop` or `keep_on` outcome. For `sent_not_recorded`, check the command ID before retrying. The stop was sent even though its tags were not saved. |
 | `foundry-status-check-failed` | Check the instance and system status checks in EC2. |
 | `foundry-<env>-controller-failing` | Check the function log for a crash, timeout or configuration error, including a [slow portrait](#portrait-timeouts). |
 | `foundry-stop-failed` | Check the [Systems Manager command output](#the-lobbys-controller). This EventBridge rule reports a stop that failed after the controller sent it, for a Member or for the [idle stop](#idle-stop). |
@@ -347,7 +347,19 @@ has the reasons, and the [status API](status-api.md#the-idle-check) every rule.
 - **After a failed stop** the host stays on, and the next stop comes 60 minutes
   after the failed one.
 
-Foundry Admin shows the time. To see the timer itself:
+**Keep it on for an hour.** If players are late or taking a break, use this
+control beside the idle stop time on the Foundry status card once
+[The Lobby #459](https://github.com/CraigDevJohnson/the-lobby/issues/459) ships.
+The site sends [`POST /server/keep-on`](status-api.md#post-serverkeep-on).
+Each press restarts the hour. There is no cap, and the 12-hour alarm still
+applies ([ADR 0012](adr/0012-keep-the-host-on-for-an-hour-from-the-press.md)).
+
+The controller accepts a request even if the deadline just passed, as long
+as the host still has an idle stop to put off. If a check has already
+decided to stop the host, it still sends the stop. Wait for the host to stop
+before starting it again. The local listener returns `404` for this request.
+
+To see the timer itself, read the tag.
 
 ```sh
 aws ec2 describe-tags --profile workloads-readonly \
@@ -373,8 +385,9 @@ world during the pause, the hour counts from when the last of them left.
 If nobody connected during the pause, or the host rebooted after they left, the
 timer still counts from before the pause, and the first check after it can stop
 the host at once. An open world with nobody in it does not count as a visit. To
-give the host a fresh hour then, end the timer before turning the rule on
-again. This changes AWS too:
+give the host a fresh hour, use **Keep it on for an hour** before you turn the
+rule on again. If the control is unavailable, clear the timer by hand first.
+This changes AWS too.
 
 ```sh
 aws ec2 create-tags --profile workloads-admin --resources i-05dfb9abbc1caac32 \
@@ -1057,9 +1070,9 @@ aws ec2 describe-instances --instance-ids i-05dfb9abbc1caac32 \
 aws ssm get-command-invocation --command-id <id> --instance-id i-05dfb9abbc1caac32 --profile workloads-admin
 ```
 
-Each start and stop is a `start` or `stop` line in the function's log, with
-who asked: the Member the site named, the caller's own role session, or
-`idle-stop` for the [idle stop](#idle-stop).
+The function logs each change as `start`, `stop` or `keep_on`. The line says
+[who asked](status-api.md#who-asked), including the Member when the site's
+role signed the request. The [idle stop](#idle-stop) uses the caller `idle-stop`.
 
 The `foundry-<env>-controller-failing` alarm emails through the workloads
 `alerts` topic when the function crashed, timed out, or could not start, for

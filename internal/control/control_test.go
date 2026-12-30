@@ -3,12 +3,17 @@ package control
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -406,6 +411,54 @@ func TestRecordIdleSince(t *testing.T) {
 			})}
 			if err := s.RecordIdleSince(t.Context(), test.since); !errors.Is(err, test.err) || writes != 1 {
 				t.Fatalf("writes=%d err=%v", writes, err)
+			}
+		})
+	}
+}
+
+func TestOnlyKeepOnTagsTheHostWithoutARetry(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		write    func(*Service) error
+		key      string
+		attempts int
+	}{
+		{"keep-on", func(s *Service) error { return s.KeepOn(t.Context(), sentAt) }, "foundry:idle-since", 1},
+		{"idle check", func(s *Service) error { return s.RecordIdleSince(t.Context(), sentAt) }, "foundry:idle-since", 2},
+		{"stop", func(s *Service) error {
+			_, err := s.Stop(t.Context(), "why", status.StopByLobby)
+			return err
+		}, "foundry:stop-command", 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				if r.FormValue("Action") != "CreateTags" || r.FormValue("ResourceId.1") != instanceID || r.FormValue("Tag.1.Key") != test.key {
+					t.Errorf("unexpected call: %v", r.Form)
+				}
+				if test.key == "foundry:idle-since" && (r.FormValue("Tag.1.Value") != "2026-10-14T09:30:05Z" || r.Form.Has("Tag.2.Key")) {
+					t.Errorf("unexpected timer: %v", r.Form)
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				io.WriteString(w, `<Response><Errors><Error><Code>InternalError</Code><Message>try again</Message></Error></Errors></Response>`)
+			}))
+			defer server.Close()
+			s := &Service{
+				InstanceID: instanceID,
+				EC2: ec2.New(ec2.Options{
+					Region: "us-west-2", BaseEndpoint: aws.String(server.URL), RetryMaxAttempts: 2,
+					Credentials: aws.AnonymousCredentials{},
+					Retryer: retry.NewStandard(func(o *retry.StandardOptions) {
+						o.Backoff = retry.BackoffDelayerFunc(func(int, error) (time.Duration, error) { return 0, nil })
+					}),
+				}),
+				SSM: sendFunc(func(context.Context, *ssm.SendCommandInput) (*ssm.SendCommandOutput, error) {
+					return &ssm.SendCommandOutput{Command: &ssmtypes.Command{CommandId: aws.String(commandID)}}, nil
+				}),
+			}
+			if err := test.write(s); code(err) != "InternalError" || int(attempts.Load()) != test.attempts {
+				t.Errorf("%d attempts, want %d: %v", attempts.Load(), test.attempts, err)
 			}
 		})
 	}

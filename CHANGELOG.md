@@ -6,6 +6,9 @@ entry names its pull request. Routine Dependabot updates are left out.
 
 ## Unreleased
 
+- The Lobby can [keep an idle host on](docs/status-api.md#post-serverkeep-on)
+  for another hour. Each press restarts the 60 minutes. Craig deploys both
+  controllers through Deploy (refs #113).
 - [Admin status](docs/status-api.md#get-adminserver) reports when a stopped
   host last ran and, when known, whether The Lobby or the idle check requested
   the stop. Only admins receive `last_run`. Craig applies

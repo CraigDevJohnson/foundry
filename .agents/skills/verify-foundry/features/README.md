@@ -55,6 +55,7 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Start session](./start-session.md) covers `POST /server/start` on both entry points: the start, nothing to start, the refusals, a start that someone else made first, and who asked.
 - [End session](./end-session.md) covers `POST /server/stop` on both entry points: the confirmation, the stop command and its tags, the caller, the status as shutdown proceeds, refusals and a missing host.
 - [Idle stop](./idle-stop.md) covers the scheduled idle check: the timer, the stop it sends after 60 minutes, what ends the timer, a look that can't tell, and `idle_stop_at` and `last_run` in `GET /admin/server`.
+- [Keep on](./keep-on.md) covers `POST /server/keep-on`: the restarted 60 minutes, a stop time that has passed, the refusals, a tag that can't be written, and who may ask.
 - [Party](./party.md) covers `GET /parties`, `GET /parties/{world}` and the portraits: the current export, the crop, the kept copy, a replaced export, S3 failures, and who may read.
 - [The controller on your computer](./local-listener.md) covers the local port's own guards: loopback only, the Host check, cross-origin requests, and settings that stop it before it serves.
 

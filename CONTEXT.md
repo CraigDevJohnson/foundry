@@ -90,6 +90,7 @@ _Avoid_: Power off (when Foundry has not been shut down first)
 **Idle stop**:
 The End session the controller runs by itself after 60 minutes with nobody
 connected, or with no world open (ADR 0009). It needs no confirmation.
+An admin can restart the hour from The Lobby (ADR 0012).
 _Avoid_: Auto-shutdown, timeout
 
 **Idle check**:

@@ -1,6 +1,6 @@
 ---
 name: verify-foundry
-description: "Prove changes to Foundry's controller on the local port and a stand-in Lambda runtime. Exercise status, start, stop, the party exports and the scheduled idle check against local stand-ins for EC2, Systems Manager, S3 and the join page. Use after changing cmd/lambda or internal/, or to verify the controller offline. Keep evidence in .verify/. No AWS credentials needed."
+description: "Prove changes to Foundry's controller on the local port and a stand-in Lambda runtime. Exercise status, start, stop, keep-on, the party exports and the scheduled idle check against local stand-ins for EC2, Systems Manager, S3 and the join page. Use after changing cmd/lambda or internal/, or to verify the controller offline. Keep evidence in .verify/. No AWS credentials needed."
 ---
 
 # Verify Foundry
@@ -76,6 +76,7 @@ control-foundry request POST /server/stop --json '{"nobody_playing": true}'
 control-foundry invoke POST /server/stop --json '{"nobody_playing": true}' --member member@example.com
 control-foundry invoke GET /server --caller operator
 control-foundry invoke GET /admin/server --caller site
+control-foundry invoke POST /server/keep-on --member member@example.com
 ```
 
 `request` sends what curl sends: no browser headers unless you add them with `--header "Name: value"`. `invoke` hands the controller a Function URL event. `--caller` is the identity AWS would have verified: `site` (the default), `other-site`, `operator`, `unsigned`, or a full session ARN. `--member` is the `X-Lobby-Member` header.
@@ -96,6 +97,7 @@ control-foundry request POST /server/stop --json '{"nobody_playing": true}' --la
 - `--expect-call OPERATION:KEY=VALUE,...`: an AWS call it made for this one request, with these parameters, such as `'SendCommand:DocumentName=foundry-stop,TimeoutSeconds=60'`. EC2's parameters have the names of its Query API (`ResourceId.1`, `Tag.1.Key`). A count alone does not show what was asked for.
 - `--expect-log MSG:KEY=VALUE,...`: a log line the controller wrote for this one request.
 - `--expect-portrait COLORS`, on `invoke` only: the body came base64-encoded and is a whole JPEG of 384 by 384, at most 100,000 bytes, with no metadata, that shows these four colors top left, top right, bottom left and bottom right.
+- `--expect-idle-stop-at timer`, on `invoke` only: the answer's `idle_stop_at` is 60 minutes after the idle timer that the stand-in host holds. `--expect-idle-stop-at request` also checks that the timer holds the time of this request.
 
 A body that is not text is shown as its size and a digest, never as bytes, and a long one is cut after 4,000 characters. The checks still read all of it.
 
@@ -239,7 +241,7 @@ The repo's checks cover what they can of these with their own stand-ins: `task c
 
 - `scripts/control-foundry`: the one command for everything above. `control-foundry --help` lists its commands.
 - `scripts/party.py`: the stand-in bucket and the invented exports, and what a small JPEG must look like. `scripts/portrait_colors.go` reads a portrait's colors.
-- `scripts/test_party.py`: offline tests of the S3 stand-in and of `--expect-portrait`, without a controller. Run `python3 .agents/skills/verify-foundry/scripts/test_party.py` after changing either.
+- `scripts/test_party.py` tests the S3 stand-in, `--expect-portrait` and `--expect-idle-stop-at` without a controller. Run `python3 .agents/skills/verify-foundry/scripts/test_party.py` after changing any of them.
 - `scripts/standin.py`: the stand-ins, and the supervisor of the run's two controllers. Launch starts it with the run's paths; there is no reason to run it by hand. `python3 .agents/skills/verify-foundry/scripts/standin.py --help` lists what launch passes.
 
 There is nothing to install and no lockfile to keep current: the scripts use only the Python standard library, `portrait_colors.go` only Go's, and the controller is built with the Go toolchain and the modules the repo already pins.

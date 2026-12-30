@@ -1,12 +1,12 @@
 # Idle stop
 
-A host that somebody forgot stops by itself after 60 minutes with nobody connected. Every five minutes a schedule has the controller look at the host once. The first look that finds it idle starts a timer on the host's tags, and `GET /admin/server` then says when the host will stop. Somebody who connects ends the timer. A look past the 60 minutes sends the same stop as [End session](./end-session.md).
+A host that somebody forgot stops by itself after 60 minutes with nobody connected. Every five minutes a schedule has the controller look at the host once. The first look that finds it idle starts a timer on the host's tags, and `GET /admin/server` then says when the host will stop. Somebody who connects ends the timer. [Keep on](./keep-on.md) starts the 60 minutes again when a Member asks. A look past the 60 minutes sends the same stop as [End session](./end-session.md).
 
 ## Sub-features
 
 - `idle-host-off` does nothing while the host is not running.
 - `idle-timer-starts` writes the `foundry:idle-since` tag on the first look that finds a running host with nobody connected, and sends no stop.
-- `idle-stop-time` gives `idle_stop_at`, 60 minutes after the timer's start, in the site's signed `GET /admin/server` and in no other answer.
+- `idle-stop-time` gives `idle_stop_at`, 60 minutes after the timer's start, in the site's signed `GET /admin/server`, and in no player status, start or stop answer.
 - `idle-stop-waits` does nothing while the timer is younger than 60 minutes.
 - `idle-stop-sent` sends one `foundry-stop` when the timer is 60 minutes old, records it on the host's tags as a Member's stop is, and logs it with the caller `idle-stop`.
 - `idle-last-run` writes `idle` in `foundry:stop-by` with that stop. Once the host is off, `last_run` in the site's signed `GET /admin/server` says `idle`.

@@ -2,7 +2,7 @@
 // starts the host with EC2, or sends it the stop document, which shuts Foundry
 // down and then powers the host off (ADR 0006). It never waits for either to
 // finish; the status observation (internal/status) follows them from there. It
-// also keeps the idle check's timer on the host's tags (ADR 0009).
+// also keeps the idle timer on the host's tags (ADR 0009, ADR 0012).
 package control
 
 import (
@@ -140,11 +140,11 @@ func (s *Service) Stop(ctx context.Context, comment string, by status.StopOrigin
 		return "", errors.New("Systems Manager answered the stop with an unexpected record")
 	}
 	command := aws.ToString(output.Command.CommandId)
-	err = s.tagHost(context.WithoutCancel(ctx),
-		ec2types.Tag{Key: aws.String(status.StopCommandTag), Value: aws.String(command)},
-		ec2types.Tag{Key: aws.String(status.StopRequestedTag), Value: aws.String(s.now().UTC().Format(time.RFC3339))},
-		ec2types.Tag{Key: aws.String(status.StopByTag), Value: aws.String(string(by))},
-	)
+	err = s.tagHost(context.WithoutCancel(ctx), []ec2types.Tag{
+		{Key: aws.String(status.StopCommandTag), Value: aws.String(command)},
+		{Key: aws.String(status.StopRequestedTag), Value: aws.String(s.now().UTC().Format(time.RFC3339))},
+		{Key: aws.String(status.StopByTag), Value: aws.String(string(by))},
+	})
 	if err != nil {
 		return command, fmt.Errorf("%w: %w", ErrStopNotRecorded, err)
 	}
@@ -154,17 +154,27 @@ func (s *Service) Stop(ctx context.Context, comment string, by status.StopOrigin
 // RecordIdleSince writes the idle timer to the host's tags. The zero time
 // clears it with an empty value, because the role can't delete a tag.
 func (s *Service) RecordIdleSince(ctx context.Context, since time.Time) error {
+	return s.tagHost(ctx, []ec2types.Tag{idleTag(since)})
+}
+
+// KeepOn restarts the idle timer at since, for a person who asked. EC2 is asked
+// once, because that person sees a failure and can ask again.
+func (s *Service) KeepOn(ctx context.Context, since time.Time) error {
+	return s.tagHost(ctx, []ec2types.Tag{idleTag(since)}, func(o *ec2.Options) { o.RetryMaxAttempts = 1 })
+}
+
+func idleTag(since time.Time) ec2types.Tag {
 	var value string
 	if !since.IsZero() {
 		value = since.UTC().Format(time.RFC3339)
 	}
-	return s.tagHost(ctx, ec2types.Tag{Key: aws.String(status.IdleSinceTag), Value: aws.String(value)})
+	return ec2types.Tag{Key: aws.String(status.IdleSinceTag), Value: aws.String(value)}
 }
 
-func (s *Service) tagHost(ctx context.Context, tags ...ec2types.Tag) error {
+func (s *Service) tagHost(ctx context.Context, tags []ec2types.Tag, optFns ...func(*ec2.Options)) error {
 	ctx, cancel := context.WithTimeout(ctx, RecordTimeout)
 	defer cancel()
-	_, err := s.EC2.CreateTags(ctx, &ec2.CreateTagsInput{Resources: []string{s.InstanceID}, Tags: tags})
+	_, err := s.EC2.CreateTags(ctx, &ec2.CreateTagsInput{Resources: []string{s.InstanceID}, Tags: tags}, optFns...)
 	return err
 }
 

@@ -37,7 +37,8 @@ var now = time.Date(2026, 10, 13, 18, 3, 12, 0, time.UTC)
 
 type observeFunc func(context.Context) status.Report
 
-func (f observeFunc) Observe(ctx context.Context) status.Report { return f(ctx) }
+func (f observeFunc) Observe(ctx context.Context) status.Report             { return f(ctx) }
+func (f observeFunc) ObserveWithoutRetry(ctx context.Context) status.Report { return f(ctx) }
 
 // fixed always reports the same observation.
 func fixed(report status.Report) Observer {
@@ -86,6 +87,11 @@ func (u unchanged) Stop(context.Context, string, status.StopOrigin) (string, err
 func (u unchanged) RecordIdleSince(context.Context, time.Time) error {
 	u.t.Error("the idle timer was written")
 	return errors.New("unexpected idle timer")
+}
+
+func (u unchanged) KeepOn(context.Context, time.Time) error {
+	u.t.Error("the host was kept on")
+	return errors.New("unexpected keep-on")
 }
 
 func newServer(observer Observer) (http.Handler, *bytes.Buffer) {
@@ -491,6 +497,9 @@ func TestRoutes(t *testing.T) {
 		{http.MethodGet, "/server/start", http.StatusMethodNotAllowed, `{"code":"method_not_allowed"}`, "POST"},
 		{http.MethodPut, "/server/stop", http.StatusMethodNotAllowed, `{"code":"method_not_allowed"}`, "POST"},
 		{http.MethodPost, "/server/stop", http.StatusBadRequest, `{"code":"confirmation_required"}`, ""},
+		{http.MethodGet, "/server/keep-on", http.StatusMethodNotAllowed, `{"code":"method_not_allowed"}`, "POST"},
+		{http.MethodPut, "/server/keep-on", http.StatusMethodNotAllowed, `{"code":"method_not_allowed"}`, "POST"},
+		{http.MethodPost, "/server/keep-on", http.StatusNotFound, `{"code":"not_found"}`, ""},
 		{http.MethodPost, "/server/restart", http.StatusNotFound, `{"code":"not_found"}`, ""},
 		{http.MethodPost, "/server/start/", http.StatusNotFound, `{"code":"not_found"}`, ""},
 		{http.MethodGet, "//server", http.StatusNotFound, `{"code":"not_found"}`, ""},
@@ -720,16 +729,18 @@ func statusRequest(path, caller string) events.LambdaFunctionURLRequest {
 	return event
 }
 
+var notTheSite = []string{
+	"", siteSession, siteSession + "x", siteSession + "wrong/path", siteSession + "bad name",
+	siteSession + strings.Repeat("a", 65),
+	"arn:aws:sts::123456789012:assumed-role/site-prod-server/site",
+	"arn:aws:sts::123456789012:assumed-role/site-dev-server-copy/site",
+	"arn:aws:sts::999999999999:assumed-role/site-dev-server/site",
+	"arn:aws:sts::123456789012:assumed-role/Operator/operator",
+}
+
 func TestAdminServerRequiresSiteSession(t *testing.T) {
 	h, logs := changeServer(refuse(t), &changer{})
-	for _, caller := range []string{
-		"", siteSession, siteSession + "x", siteSession + "wrong/path", siteSession + "bad name",
-		siteSession + strings.Repeat("a", 65),
-		"arn:aws:sts::123456789012:assumed-role/site-prod-server/site",
-		"arn:aws:sts::123456789012:assumed-role/site-dev-server-copy/site",
-		"arn:aws:sts::999999999999:assumed-role/site-dev-server/site",
-		"arn:aws:sts::123456789012:assumed-role/Operator/operator",
-	} {
+	for _, caller := range notTheSite {
 		event := statusRequest("/admin/server", caller)
 		event.Headers["x-lobby-member"] = "private@example.com"
 		event.Headers["x-lobby-admin"] = "true"

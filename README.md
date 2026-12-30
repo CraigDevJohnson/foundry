@@ -126,12 +126,15 @@ no longer opens ([ADR 0008](docs/adr/0008-serve-foundry-on-443-through-nginx-on-
   records why the public address has no port: nginx on the host, not
   Cloudflare's proxy or a load balancer, and what it changed.
 - [Stop a forgotten host after an idle hour](docs/adr/0009-stop-a-forgotten-host-after-an-idle-hour.md)
-- [Name the open world in a tag of its own](docs/adr/0010-name-the-open-world-in-a-tag-of-its-own.md)
   records the one automatic stop and what counts as nobody using the host.
+- [Name the open world in a tag of its own](docs/adr/0010-name-the-open-world-in-a-tag-of-its-own.md)
+  explains how the controller can tell when no world is open.
 - [Export the open world's party at shutdown](docs/adr/0011-export-the-party-at-shutdown.md)
   explains why both controllers can serve the last complete party while
   the host is off. [Party storage](infra/README.md#party-storage) lists the
   rollout steps.
+- [Keep the host on for another hour](docs/adr/0012-keep-the-host-on-for-an-hour-from-the-press.md)
+  explains why each press restarts the idle hour.
 - [Backend architecture](docs/adr/0003-serverless-management-backend.md) records
   the Go Lambda controller direction; its notes mark the parts later replaced
   (recovery storage, invocation, and The Lobby's start and stop).

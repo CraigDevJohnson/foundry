@@ -122,6 +122,43 @@ func idleStopAt(report status.Report) (time.Time, bool) {
 	return timer.since.Add(idleStopAfter), true
 }
 
+func (h *Handler) keepOn(w http.ResponseWriter, r *http.Request) {
+	if !h.signedBySite(r) {
+		notFound(w, r)
+		return
+	}
+	requested := h.now().UTC()
+	ctx, cancel := context.WithTimeout(r.Context(), ChangeTimeout)
+	defer cancel()
+	who := h.whoAsked(r)
+	report := observeForChange(ctx, h.Status.ObserveWithoutRetry)
+	state := State(report)
+	_, hasIdleStop := idleStopAt(report)
+	switch {
+	case noServer(report):
+		h.logChange(ctx, slog.LevelInfo, "keep_on", "no_server", who, report)
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": "no_server"})
+		return
+	case state == Unknown:
+		h.logChange(ctx, slog.LevelWarn, "keep_on", "status_unknown", who, report)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "status_unknown"})
+		return
+	case !hasIdleStop:
+		h.logChange(ctx, slog.LevelInfo, "keep_on", "refused_not_idle", who, report)
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "not_idle"})
+		return
+	}
+	if err := h.Change.KeepOn(ctx, requested); err != nil {
+		h.logChange(ctx, slog.LevelError, "keep_on", "failed", who, report, "err", err.Error())
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "keep_on_failed"})
+		return
+	}
+	h.logChange(ctx, slog.LevelInfo, "keep_on", "kept_on", who, report)
+	answer := h.statusAnswer(report, state, true)
+	answer.IdleStopAt = requested.Add(idleStopAfter).Format(time.RFC3339)
+	writeJSON(w, http.StatusOK, answer)
+}
+
 // CheckIdle runs one scheduled idle check: it observes the host once and does
 // at most one thing about it. It reports every failure through its log lines
 // and their metrics, never as an error, because Lambda runs a failed scheduled
@@ -129,7 +166,7 @@ func idleStopAt(report status.Report) (time.Time, bool) {
 func (h *Handler) CheckIdle(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, ChangeTimeout)
 	defer cancel()
-	report := h.observeForChange(ctx)
+	report := observeForChange(ctx, h.Status.Observe)
 	verdict := classifyIdle(report)
 	action := nextIdleAction(verdict, readIdleTimer(report), report.ObservedAt)
 	var err error
